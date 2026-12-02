@@ -210,7 +210,7 @@ function specsFor(action) {
 }
 
 export function matchAction(event) {
-  if (!event || event.isComposing || event.repeat) return null;
+  if (!event || event.isComposing || event.keyCode === 229 || event.repeat) return null;
   // 无修饰键的按键不可能是全局快捷键：先短路，避免每次 j/k 都遍历整张表。
   if (!event.ctrlKey && !event.altKey && !event.metaKey) return null;
   for (const action of KEYMAP_ACTIONS) {
@@ -224,6 +224,7 @@ export function matchAction(event) {
 }
 
 export function matchesAction(event, actionId) {
+  if (!event || event.isComposing || event.keyCode === 229 || event.repeat) return false;
   const action = ACTIONS.get(actionId);
   if (!action) return false;
   return specsFor(action).some((spec) => {
@@ -232,20 +233,30 @@ export function matchesAction(event, actionId) {
   });
 }
 
+function acceptedModifierSets(parsed) {
+  const accepted = new Set();
+  for (const variant of variantsFor(parsed)) {
+    const shifts = variant.code.startsWith('Digit') || variant.shift
+      ? [variant.shift]
+      : [false, true];
+    for (const shift of shifts) {
+      accepted.add([variant.ctrl, variant.alt, shift, variant.meta].map(Number).join(''));
+    }
+  }
+  return accepted;
+}
+
 export function findConflict(spec, excludeId = null) {
   const parsed = parseBinding(spec);
   if (!parsed) return null;
+  const accepted = acceptedModifierSets(parsed);
   for (const action of KEYMAP_ACTIONS) {
     if (action.id === excludeId) continue;
     for (const candidate of specsFor(action)) {
       const other = parseBinding(candidate);
-      if (!other) continue;
-      if (other.code !== parsed.code || other.ctrl !== parsed.ctrl
-        || other.alt !== parsed.alt || other.meta !== parsed.meta) continue;
-      // 数字键按 Shift 精确匹配（Ctrl+Alt+Shift+1 是工作区页签，不能与 Ctrl+Alt+1 混）；
-      // 其它键在“无 Shift 绑定也接受 Shift 变体”的语义下会重叠。
-      if (parsed.code.startsWith('Digit') && other.shift !== parsed.shift) continue;
-      return action;
+      if (!other || other.code !== parsed.code) continue;
+      const otherAccepted = acceptedModifierSets(other);
+      if ([...accepted].some((modifiers) => otherAccepted.has(modifiers))) return action;
     }
   }
   return null;

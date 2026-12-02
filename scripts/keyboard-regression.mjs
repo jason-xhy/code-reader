@@ -61,6 +61,7 @@ const server = spawn(process.execPath, ["server.js"], {
   stdio: "ignore",
 });
 let failures = 0;
+let scenarios = 0;
 try {
   for (let i = 0; i < 100; i++) {
     try {
@@ -156,6 +157,7 @@ try {
     `(() => {const original=window.fetch; window.fetch=async (...args)=>{if(String(args[0]).endsWith('/lsp/references')) {await new Promise(r=>setTimeout(r,80));return new Response(JSON.stringify({locations:[1,2,3].map(line=>({path:'a.js',line,character:0}))}),{headers:{'content-type':'application/json'}});} return original(...args);}; document.querySelector('#explanation-content').classList.remove('empty-insight'); document.querySelector('#explanation-content').innerHTML='<div style="height:5000px">explanation</div>';})()`,
   );
   const test = async (name, fn) => {
+    scenarios++;
     try {
       await fn();
       console.log("PASS", name);
@@ -376,8 +378,155 @@ try {
     await key('j','KeyJ');
     assert.notDeepEqual(await cursor(), before);
   });
+  await test("K/F open dialog-scoped navigation while background shortcuts stay gated", async () => {
+    await reset();
+    await evaluate("document.querySelector('#open-menu').click(); true");
+    await wait("document.querySelector('#open-dialog')?.open === true");
+    await key('k', 'KeyK', 3);
+    await wait("window.__crKeyboardNavState?.mode === 'hint'");
+    const hint = await evaluate(`JSON.stringify({
+      targets: window.__crKeyboardNavState.items.length,
+      outside: window.__crKeyboardNavState.items.filter(item => item.id && !document.querySelector('#open-dialog').contains(document.getElementById(item.id))).map(item => item.id),
+      editorLines: window.__crKeyboardNavState.items.filter(item => item.kind === 'editor-line').length,
+      mounted: Boolean(document.querySelector('#open-dialog .cr-hint-layer'))
+    })`);
+    const hintState = JSON.parse(hint);
+    assert.ok(hintState.targets > 0);
+    assert.deepEqual(hintState.outside, []);
+    assert.equal(hintState.editorLines, 0);
+    assert.equal(hintState.mounted, true);
+    await key('Escape', 'Escape');
+    await key('f', 'KeyF', 3);
+    await wait("window.__crKeyboardNavState?.mode === 'sneak'");
+    for (const letter of 'Gi') await key(letter, `Key${letter.toUpperCase()}`);
+    await wait("window.__crKeyboardNavState?.phase === 'pick'");
+    const sneak = await evaluate(`JSON.stringify({ matches: window.__crKeyboardNavState.matches, editorMatches: window.__crKeyboardNavState.items.filter(item => item.kind === 'editor').length, dialogOpen: document.querySelector('#open-dialog').open })`);
+    const sneakState = JSON.parse(sneak);
+    assert.ok(sneakState.matches > 0);
+    assert.equal(sneakState.editorMatches, 0);
+    assert.equal(sneakState.dialogOpen, true);
+    await key('Escape', 'Escape');
+    const before = await evaluate("JSON.stringify({ sidebar: document.querySelector('#app').classList.contains('sidebar-visible'), quickpick: !document.querySelector('#quickpick').hidden })");
+    await key('b', 'KeyB', 3);
+    await key('p', 'KeyP', 3);
+    await sleep(100);
+    assert.equal(await evaluate("document.querySelector('#app').classList.contains('sidebar-visible')"), JSON.parse(before).sidebar);
+    assert.equal(await evaluate("!document.querySelector('#quickpick').hidden"), false);
+    await key('Escape', 'Escape');
+  });
+
+  await test("definition/reference routes let modal, composition, 229, and repeat events pass", async () => {
+    await reset();
+    await evaluate("window.__lspShortcutCalls=0; window.__lspShortcutOldFetch=window.fetch; window.fetch=(...args)=>{if(String(args[0]).includes('/lsp/')) window.__lspShortcutCalls++; return window.__lspShortcutOldFetch(...args)}; document.querySelector('#open-menu').click(); true");
+    await wait("document.querySelector('#open-dialog')?.open === true");
+    const outcomes = await evaluate(`(() => {
+      const target = document.activeElement;
+      const results = [];
+      for (const [key, code] of [['r','KeyR'],['.','Period']]) {
+        const event = new KeyboardEvent('keydown', { key, code, altKey: true, isComposing: true, bubbles: true, cancelable: true });
+        target.dispatchEvent(event);
+        results.push(event.defaultPrevented);
+      }
+      for (const [key, code] of [['r','KeyR'],['.','Period']]) {
+        const event = new KeyboardEvent('keydown', { key, code, altKey: true, keyCode: 229, bubbles: true, cancelable: true });
+        target.dispatchEvent(event);
+        results.push(event.defaultPrevented);
+      }
+      for (const [key, code] of [['r','KeyR'],['.','Period']]) {
+        const event = new KeyboardEvent('keydown', { key, code, altKey: true, repeat: true, bubbles: true, cancelable: true });
+        target.dispatchEvent(event);
+        results.push(event.defaultPrevented);
+      }
+      return JSON.stringify(results);
+    })()`);
+    assert.deepEqual(JSON.parse(outcomes), [false, false, false, false, false, false]);
+    await sleep(100);
+    assert.equal(await evaluate('window.__lspShortcutCalls'), 0);
+    assert.equal(await evaluate("!document.querySelector('#quickpick').hidden"), false);
+    await key('Escape', 'Escape');
+    await evaluate('window.fetch=window.__lspShortcutOldFetch; true');
+  });
+
+  await test("Mac shortcut rebinding rejects an implicit ⌘+Option collision", async () => {
+    const result = await evaluate(`import('/core/keymap.js').then(({findConflict,setBinding,resetBindings}) => {
+      const conflict = findConflict('Meta+Alt+B', 'search.workspace')?.id || null;
+      const rebound = setBinding('search.workspace', 'Meta+Alt+B');
+      resetBindings();
+      return JSON.stringify({ mac: /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent), conflict, rebound });
+    })`);
+    const state = JSON.parse(result);
+    if (state.mac) {
+      assert.equal(state.conflict, 'panel.tree');
+      assert.equal(state.rebound.ok, false);
+    } else {
+      assert.equal(state.rebound.ok, true);
+    }
+  });
+
+  await test("closing the shortcut dialog restores the settings-menu keyboard entry", async () => {
+    await reset();
+    await evaluate("document.querySelector('#settings-menu-button').click(); true");
+    await wait("!document.querySelector('#settings-menu').hidden");
+    await evaluate("document.querySelector('[data-setting=keymap]').click(); true");
+    await wait("document.querySelector('#keymap-dialog')?.open === true");
+    await key('Escape', 'Escape');
+    await wait("document.querySelector('#keymap-dialog')?.open === false");
+    await wait("document.activeElement.id === 'settings-menu-button'");
+    assert.equal(await evaluate('document.activeElement.id'), 'settings-menu-button');
+  });
+
+  await test("Quickpick candidate ArrowDown/Enter and Ex Tab do not intercept composition", async () => {
+    await reset();
+    await key('p', 'KeyP', 3);
+    await wait("Boolean(document.querySelector('.quickpick-input'))");
+    await send('Input.insertText', { text: 'demo_1' });
+    await wait("document.querySelectorAll('#quickpick .quickpick-row').length >= 2");
+    const beforeIndex = await evaluate("[...document.querySelectorAll('#quickpick .quickpick-row')].findIndex(row=>row.classList.contains('active'))");
+    const quickpickResult = await evaluate(`(() => {
+      const input = document.querySelector('.quickpick-input');
+      const results = [];
+      for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+        for (const [key, code] of [['ArrowDown','ArrowDown'],['Enter','Enter']]) {
+          const event = new KeyboardEvent('keydown', { key, code, ...composing, bubbles: true, cancelable: true });
+          input.dispatchEvent(event);
+          results.push(event.defaultPrevented);
+        }
+      }
+      return JSON.stringify({ results, open: !document.querySelector('#quickpick').hidden, focused: document.activeElement === input });
+    })()`);
+    const quickpickState = JSON.parse(quickpickResult);
+    assert.deepEqual(quickpickState.results, [false, false, false, false]);
+    assert.equal(quickpickState.open, true);
+    assert.equal(quickpickState.focused, true);
+    assert.equal(await evaluate("[...document.querySelectorAll('#quickpick .quickpick-row')].findIndex(row=>row.classList.contains('active'))"), beforeIndex);
+    await key('Escape', 'Escape');
+
+    await evaluate("window.__ts.openFile('a.js',10); document.querySelector('.cm-content').focus(); true");
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ':', code: 'Semicolon', windowsVirtualKeyCode: 186, nativeVirtualKeyCode: 186, modifiers: 8, text: ':', unmodifiedText: ':' });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ':', code: 'Semicolon', windowsVirtualKeyCode: 186, nativeVirtualKeyCode: 186, modifiers: 8 });
+    await wait("Boolean(document.querySelector('.cm-vim-panel input'))");
+    const exResult = await evaluate(`(() => {
+      const input = document.querySelector('.cm-vim-panel input');
+      input.value = 'tr';
+      const event = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', isComposing: true, bubbles: true, cancelable: true });
+      input.dispatchEvent(event);
+      const composing = { value: input.value, prevented: event.defaultPrevented };
+      const legacy = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', keyCode: 229, bubbles: true, cancelable: true });
+      input.dispatchEvent(legacy);
+      const legacy229 = { value: input.value, prevented: legacy.defaultPrevented };
+      const normal = new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true });
+      input.dispatchEvent(normal);
+      return JSON.stringify({ composing, legacy229, normalValue: input.value, normalPrevented: normal.defaultPrevented });
+    })()`);
+    const exState = JSON.parse(exResult);
+    assert.deepEqual(exState.composing, { value: 'tr', prevented: false });
+    assert.deepEqual(exState.legacy229, { value: 'tr', prevented: false });
+    assert.equal(exState.normalValue, 'trail ');
+    assert.equal(exState.normalPrevented, true);
+  });
+
   assert.equal(failures, 0, `${failures} keyboard regressions`);
-  console.log("RESULT PASS keyboard scenarios=20 failures=0");
+  console.log(`RESULT PASS keyboard scenarios=${scenarios} failures=0`);
   if (process.env.RUN_EXISTING_BROWSER) {
     await evaluate("window.__ts.openFile('src/sample.c',10)");
     await sleep(1500);

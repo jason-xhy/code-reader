@@ -19,6 +19,7 @@ import {
 let capturing = null;
 let captureHandler = null;
 let progressTimer = null;
+let returnFocusTarget = null;
 
 export function initKeymapFeature() {
   elements.keymapSettings?.addEventListener('click', openKeymapDialog);
@@ -30,6 +31,15 @@ export function initKeymapFeature() {
   elements.keymapDialog?.addEventListener('close', () => {
     stopCapture();
     renderKeymapList();
+    const target = returnFocusTarget;
+    returnFocusTarget = null;
+    // showModal's implicit opener can be a menu item hidden while opening this
+    // dialog; explicitly restore after the browser's close-focus algorithm runs.
+    setTimeout(() => {
+      const hidden = target?.closest?.('[hidden], [inert]');
+      const fallback = elements.settingsMenuButton;
+      (target?.isConnected && !hidden ? target : fallback)?.focus({ preventScroll: true });
+    }, 0);
   });
   elements.keymapReset?.addEventListener('click', () => {
     resetBindings();
@@ -85,6 +95,10 @@ export function renderShortcutHints() {
 
 export function openKeymapDialog() {
   if (!elements.keymapDialog) return;
+  const active = document.activeElement;
+  returnFocusTarget = elements.settingsMenu.contains(active)
+    ? elements.settingsMenuButton
+    : active;
   elements.keymapError.textContent = '';
   elements.keymapProgress.textContent = '';
   stopCapture();

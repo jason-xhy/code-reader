@@ -57,9 +57,11 @@ export function initShortcuts() {
     // search.js openWorkspaceSearch 同一语义：不在弹层背后开侧栏/切模式/
     // 切仓（焦点被 showModal 圈住，但面板状态会被背后改变）。Esc 关闭
     // 弹层的处理在冒泡层，不受此门禁影响。
-    if (topLayerOpen()) return;
     const action = matchAction(event);
     if (!action) return;
+    // K/F create a navigation layer inside the current top-level dialog; all other
+    // global actions must leave the background untouched while a modal is open.
+    if (topLayerOpen() && action !== 'nav.hint' && action !== 'nav.sneak') return;
     let handled = true;
     switch (action) {
       case 'workspace.prev':
@@ -150,6 +152,9 @@ export function initShortcuts() {
         return;
       }
     }
+    // These actions bubble so editor-local handlers can run first, but must obey the
+    // same modal/composition/repeat gates as the capture-phase global shortcuts.
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat || topLayerOpen()) return;
     const editing = isEditableTarget(event.target);
     const dialogOpen = Boolean(document.querySelector('dialog[open]'));
     if (matchesAction(event, 'goto.definition')) {

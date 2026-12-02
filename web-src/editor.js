@@ -552,7 +552,7 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
     }
   }, true);
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Tab') return;
+    if (event.key !== 'Tab' || event.isComposing || event.keyCode === 229) return;
     const input = event.target;
     if (!(input instanceof HTMLInputElement)) return;
     const panel = input.closest('.cm-vim-panel');
@@ -1103,6 +1103,9 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   function quickpickKeydown(event) {
     const items = state.quickpickItems;
     if (!items) return false;
+    // Arrow/Enter/Escape may belong to an IME candidate session even when the
+    // browser delivers them to the page; never move, select, or close Quickpick.
+    if (event.isComposing || event.keyCode === 229) return true;
     if (event.defaultPrevented) return true;
     // 搜索输入框聚焦时，字符键属于输入（j/k/数字/Ctrl+d 等都不要当导航）；
     // 只保留列表导航键。

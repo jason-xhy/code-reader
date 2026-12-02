@@ -9,10 +9,10 @@ export function isEditableTarget(target) {
 }
 
 // 顶层弹层在场时，后台快捷键（如 Ctrl+Alt+B）不应抢焦点。
-// 消费方（shortcuts.js 捕获层、search.js openWorkspaceSearch）各自结合
-// defaultPrevented/isComposing/repeat 判断，不再提供聚合函数。
+// K/F 导航例外：它们的目标收集与标签层挂载限定在当前顶层窗口。
 export function topLayerOpen() {
   return Boolean(document.querySelector('dialog[open]'))
+    || !elements.questionEditor.hidden
     || !elements.commitOverlay.hidden
     || !elements.animationOverlay.hidden
     || state.animationOpen;

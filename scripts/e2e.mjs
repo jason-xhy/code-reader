@@ -1062,6 +1062,12 @@ appSource.includes('createAnimationHtml') && appSource.includes('fetchFunctionHi
     && html.includes('Ctrl+Alt+P'),
     '前端工作区搜索：输入框 + 引用窗口预览 + Ctrl+Alt+P / \\s 入口',
   );
+  assert(
+    html.includes('工作区搜索（主窗口；模态弹层中让路）')
+    && html.includes('在主窗口或当前顶层对话框内给可操作元素')
+    && html.includes('在主窗口或当前顶层对话框内输入两个字符定位'),
+    '快捷键帮助准确说明搜索的模态门禁与 K/F 当前顶层作用域',
+  );
   assert(appSource.includes('applyEditorFont') && appSource.includes('code-reader-theme-v2'), '前端同步本地字体并以本地主题为默认');
   assert(
     appSource.includes("binding: 'Ctrl+Alt+1'") && appSource.includes("binding: 'Ctrl+Alt+2'")
