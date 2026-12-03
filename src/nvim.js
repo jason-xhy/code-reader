@@ -1,6 +1,7 @@
 // one-shot: code-reader 应用源码（本项目固定模块，非 agent 探索脚本）; no-generalize: nvim PTY 通道与应用仓库会话强绑定
 // grill: 成品检索=skill 库无 nvim PTY 通道成品; 输入固定=HTTP upgrade + WS JSON 消息; 步骤机械=校验仓库/路径→spawn PTY→双向转发; 判读固定=进程退出码与 WS 消息; 失效场景=构造不出（仅本应用）
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pty from 'node-pty';
 import { WebSocketServer } from 'ws';
 import { editorStatus } from './editor-env.js';
@@ -9,6 +10,7 @@ import { getRepository } from './repositories.js';
 const MAX_INPUT_BYTES = 1024 * 1024;
 const DEFAULT_COLS = 120;
 const DEFAULT_ROWS = 32;
+const VIM_COMMAND_KEYS_SCRIPT = fileURLToPath(new URL('./vim-command-keys.vim', import.meta.url));
 
 function resolveRepositoryFile(root, file) {
   if (typeof file !== 'string' || !file || file.includes('\0') || path.isAbsolute(file)) return null;
@@ -86,7 +88,9 @@ export function attachNvim(server, { port }) {
       return;
     }
     const line = Math.max(1, Number.parseInt(url.searchParams.get('line') || '1', 10) || 1);
-    const args = absolute ? [`+${line}`, absolute] : [];
+    const vimCommandKeys = process.platform === 'darwin' && active.program === 'vim';
+    const args = vimCommandKeys ? ['-S', VIM_COMMAND_KEYS_SCRIPT] : [];
+    if (absolute) args.push(`+${line}`, absolute);
 
     let term;
     try {
@@ -107,7 +111,7 @@ export function attachNvim(server, { port }) {
       return;
     }
 
-    ws.send(JSON.stringify({ t: 'ready', program: active.program }));
+    ws.send(JSON.stringify({ t: 'ready', program: active.program, vimCommandKeys }));
     term.onData((data) => {
       if (ws.readyState !== 1) return;
       ws.send(JSON.stringify({ t: 'd', d: data }));

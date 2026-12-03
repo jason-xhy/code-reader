@@ -34,8 +34,11 @@ let session = null;
 let observer = null;
 let profileTheme = null;
 let profileFont = null;
+let vimCommandKeys = false;
+let visualCommandKeys = '';
 
 const DEFAULT_FONT_FAMILY = '"SFMono-Regular", Consolas, "Liberation Mono", monospace';
+const VIM_COMMAND_KEY_CODES = { c: '\x1b[195~', x: '\x1b[196~' };
 
 // 与内置编辑器同一字体来源：本地终端/桌面等宽字体（profile.font）。
 function fontOptions(font) {
@@ -122,9 +125,22 @@ function createTerminal() {
   term.open(termHost());
   term.onData((data) => send({ t: 'i', d: data }));
   term.onResize(({ cols, rows }) => send({ t: 'r', c: cols, r: rows }));
+  term.parser.registerOscHandler(9051, (keys) => {
+    if (!vimCommandKeys || !/^c?x?$/.test(keys)) return false;
+    visualCommandKeys = keys;
+    return true;
+  });
   term.attachCustomKeyEventHandler((event) => {
-    if (event.type !== 'keydown' || !event.ctrlKey || !event.shiftKey) return true;
+    if (event.type !== 'keydown') return true;
     const key = event.key.toLowerCase();
+    if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.isComposing
+        && (key === 'c' || key === 'x') && visualCommandKeys.includes(key)
+        && !term.hasSelection() && !window.getSelection()?.toString()) {
+      event.preventDefault();
+      if (!event.repeat) send({ t: 'i', d: VIM_COMMAND_KEY_CODES[key] });
+      return false;
+    }
+    if (!event.ctrlKey || !event.shiftKey) return true;
     if (key === 'c' && term.hasSelection()) {
       navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
       return false;
@@ -143,6 +159,8 @@ function createTerminal() {
 }
 
 function disconnect() {
+  vimCommandKeys = false;
+  visualCommandKeys = '';
   if (socket) {
     try {
       socket.close();
@@ -161,20 +179,26 @@ function connect({ repositoryId, file, line }) {
     params.set('file', file);
     params.set('line', String(Math.max(1, line || 1)));
   }
-  socket = new WebSocket(`${scheme}://${location.host}/nvim?${params.toString()}`);
-  socket.onopen = () => {
+  const connection = new WebSocket(`${scheme}://${location.host}/nvim?${params.toString()}`);
+  socket = connection;
+  connection.onopen = () => {
     setStatus(file ? `本地编辑器 · ${file}` : '本地编辑器');
     fitNow();
     term?.focus();
   };
-  socket.onmessage = (event) => {
+  connection.onmessage = (event) => {
+    if (socket !== connection) return;
     let message;
     try {
       message = JSON.parse(event.data);
     } catch {
       return;
     }
-    if (message.t === 'ready') { setStatus(`${message.program} · ${file || '本地编辑器'}`); return; }
+    if (message.t === 'ready') {
+      vimCommandKeys = message.vimCommandKeys === true;
+      setStatus(`${message.program} · ${file || '本地编辑器'}`);
+      return;
+    }
     if (message.t === 'd') {
       term?.write(message.d);
       return;
@@ -188,9 +212,10 @@ function connect({ repositoryId, file, line }) {
       term?.write(`\r\n\x1b[31m${message.m || '本地编辑器启动失败'}\x1b[0m\r\n`);
     }
   };
-  socket.onclose = () => {
-    socket = null;
+  connection.onclose = () => {
+    if (socket !== connection) return;
     if (session) setStatus('连接已断开，点「重启」重连');
+    disconnect();
   };
 }
 
