@@ -223,52 +223,49 @@ export function matchAction(event) {
   return null;
 }
 
-export function matchesAction(event, actionId) {
-  const action = ACTIONS.get(actionId);
-  if (!action) return false;
-  return specsFor(action).some((spec) => {
-    const parsed = parseBinding(spec);
-    return parsed && variantsFor(parsed).some((variant) => bindingMatches(event, variant));
-  });
-}
-
 export function findConflict(spec, excludeId = null) {
   const parsed = parseBinding(spec);
   if (!parsed) return null;
+  const variants = variantsFor(parsed);
   for (const action of KEYMAP_ACTIONS) {
     if (action.id === excludeId) continue;
     for (const candidate of specsFor(action)) {
       const other = parseBinding(candidate);
       if (!other) continue;
-      if (other.code !== parsed.code || other.ctrl !== parsed.ctrl
-        || other.alt !== parsed.alt || other.meta !== parsed.meta) continue;
       // 数字键按 Shift 精确匹配（Ctrl+Alt+Shift+1 是工作区页签，不能与 Ctrl+Alt+1 混）；
       // 其它键在“无 Shift 绑定也接受 Shift 变体”的语义下会重叠。
-      if (parsed.code.startsWith('Digit') && other.shift !== parsed.shift) continue;
-      return action;
+      const overlaps = variantsFor(other).some((existing) => variants.some((proposed) => (
+        existing.code === proposed.code && existing.ctrl === proposed.ctrl
+        && existing.alt === proposed.alt && existing.meta === proposed.meta
+        && (!existing.code.startsWith('Digit') || existing.shift === proposed.shift)
+      )));
+      if (overlaps) return action;
     }
   }
   return null;
 }
 
-// 供界面展示：主键位 + 自动备用键（Shift 变体 / macOS 的 ⌘+Option 变体）。
-export function bindingVariants(actionId) {
-  const action = ACTIONS.get(actionId);
-  if (!action) return [];
-  const parsed = parseBinding(getBinding(actionId));
+function variantLabel({ ctrl, alt, shift, meta, code }) {
+  return [
+    ctrl && 'Ctrl',
+    meta && IS_MAC && '⌘',
+    alt && (IS_MAC && meta ? 'Option' : 'Alt'),
+    shift && 'Shift',
+    meta && !IS_MAC && 'Meta',
+    keyForCode(code),
+  ].filter(Boolean).join('+');
+}
+
+// 展示匹配器实际接受的主键位与备用键。
+export function bindingVariants(actionId, binding = getBinding(actionId)) {
+  const parsed = parseBinding(binding);
   if (!parsed) return [];
-  const variants = [];
-  const base = [parsed.ctrl ? 'Ctrl' : '', parsed.alt ? 'Alt' : '', parsed.shift ? 'Shift' : '']
-    .filter(Boolean).join('+');
-  const key = keyForCode(parsed.code) || '';
-  variants.push(`${base ? `${base}+` : ''}${key}`);
-  if (!parsed.code.startsWith('Digit') && !parsed.shift) {
-    const shifted = [parsed.ctrl ? 'Ctrl' : '', parsed.alt ? 'Alt' : '', 'Shift'].filter(Boolean).join('+');
-    variants.push(`${shifted}+${key}`);
+  const labels = [binding];
+  for (const variant of variantsFor(parsed)) {
+    if (variant !== parsed) labels.push(variantLabel(variant));
+    if (!variant.code.startsWith('Digit') && !variant.shift) {
+      labels.push(variantLabel({ ...variant, shift: true }));
+    }
   }
-  if (IS_MAC && parsed.ctrl && parsed.alt) {
-    const mac = ['⌘', 'Option', parsed.shift ? 'Shift' : ''].filter(Boolean).join('+');
-    variants.push(`${mac}+${key}`);
-  }
-  return variants;
+  return labels;
 }

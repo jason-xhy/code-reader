@@ -65,6 +65,7 @@ export const elements = {
   repoNoticeClose: $('#repo-notice-close'),
   vimHelpDialog: $('#vim-help-dialog'),
   vimHelpClose: $('#vim-help-close'),
+  vimHelpKeymap: $('#vim-help-keymap'),
   repositoryTags: $('#repository-tags'),
   lspBadge: $('#lsp-badge'),
   lspState: $('#lsp-state'),

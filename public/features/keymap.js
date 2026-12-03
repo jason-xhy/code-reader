@@ -79,8 +79,38 @@ export function renderShortcutHints() {
   if (elements.settingsMenuButton) {
     elements.settingsMenuButton.title = `LLM 设置、编辑器环境、快捷键与知识库（${compact('settings.open')}）`;
   }
+  renderHelpKeymap();
   // 工作区页签上方的直达键也在页签渲染时从 keymap 读；改绑后重建一次页签。
   if ((elements.workspaceTabs?.children.length || 0) > 0) renderWorkspaceTabs();
+}
+
+function renderHelpKeymap() {
+  const list = elements.vimHelpKeymap;
+  const rows = KEYMAP_ACTIONS.map((action) => {
+    const row = document.createElement('div');
+    row.dataset.action = action.id;
+    const [primary, ...alternatives] = bindingVariants(action.id);
+    const label = document.createElement('dt');
+    label.textContent = action.label;
+    const binding = document.createElement('dd');
+    const key = document.createElement('kbd');
+    key.textContent = primary;
+    binding.append(key);
+    if (isCustomized(action.id)) binding.append('（已改绑）');
+    const extra = document.createElement('span');
+    extra.textContent = describeExtraBindings(action, alternatives);
+    binding.append(extra);
+    row.append(label, binding);
+    return row;
+  });
+  list.replaceChildren(...rows);
+}
+
+function describeExtraBindings(action, alternatives) {
+  const variants = alternatives.length ? `备用 ${alternatives.join(' / ')}` : '';
+  const legacyBindings = action.legacy?.flatMap((spec) => bindingVariants(action.id, spec)) || [];
+  const legacy = legacyBindings.length ? `兼容 ${legacyBindings.join(' / ')}` : '';
+  return [variants, legacy].filter(Boolean).join(' · ');
 }
 
 export function openKeymapDialog() {
@@ -124,8 +154,7 @@ function renderKeymapList() {
     const variants = document.createElement('span');
     variants.className = 'keymap-variants';
     const extra = bindingVariants(action.id).slice(1);
-    const legacy = action.legacy?.length ? `兼容 ${action.legacy.join(' / ')}` : '';
-    variants.textContent = [...extra, legacy].filter(Boolean).join(' · ')
+    variants.textContent = describeExtraBindings(action, extra)
       || (action.digit ? 'Shift 必需（区别于 Ctrl+Alt+数字）' : '');
     row.append(label, button, variants);
     elements.keymapList.append(row);

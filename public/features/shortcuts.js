@@ -5,7 +5,7 @@ import { createVimNav } from '../vim-nav.js';
 import { elements } from '../core/dom.js';
 import { state, editor } from '../core/state.js';
 import { isEditableTarget, topLayerOpen } from '../core/policies.js';
-import { matchAction, matchesAction } from '../core/keymap.js';
+import { matchAction } from '../core/keymap.js';
 import { activateWorkspaceByIndex, activateWorkspaceByOffset } from './workspace.js';
 import {
   cancelTreeFocusRequest,
@@ -46,10 +46,9 @@ export function initShortcuts() {
     editor?.quickpickKeydown(event);
   }, true);
 
-  // 编辑器 ⇄ nvim 页签切换、工作区切仓、两侧栏入口、工作区搜索、阅读路径列表。
+  // 模式、工作区、侧栏、搜索、阅读路径及定义/引用等全局快捷键。
   // 键位全部来自 core/keymap.js：用户可在「快捷键」设置里改绑（fcitx 默认占用
   // Ctrl+Alt+P、UKUI 占用 Ctrl+Alt+L 这类桌面差异，页面收不到按键，只能改键位）。
-  // 所有 Ctrl+Alt+X 同时接受 Ctrl+Alt+Shift+X 备用形态（macOS 另接受 ⌘+Option+X）。
   // 捕获阶段消费事件：否则 CodeMirror / xterm 会先把组合键当成输入。
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || event.repeat) return;
@@ -60,6 +59,15 @@ export function initShortcuts() {
     if (topLayerOpen()) return;
     const action = matchAction(event);
     if (!action) return;
+    if (action === 'goto.definition' || action === 'goto.references') {
+      if (!state.repository || !state.currentFile) return;
+      const optionText = event.altKey && !event.ctrlKey && !event.metaKey
+        && (event.key.length === 1 || event.key === 'Dead');
+      if (optionText && isEditableTarget(event.target)) {
+        const codeContent = event.target.closest('.cm-content') && elements.editorHost.contains(event.target);
+        if (!codeContent || editor?.isTyping()) return;
+      }
+    }
     let handled = true;
     switch (action) {
       case 'workspace.prev':
@@ -95,12 +103,17 @@ export function initShortcuts() {
       case 'nvim.mode':
         setEditorMode('nvim');
         break;
+      case 'goto.definition':
+        gotoDefinition();
+        break;
+      case 'goto.references':
+        gotoReferences();
+        break;
       default: {
         const slot = action.startsWith('workspace.slot')
           ? Number(action.slice('workspace.slot'.length))
           : 0;
         if (slot >= 1 && slot <= 9) activateWorkspaceByIndex(slot - 1);
-        // goto.definition / goto.references 在下面的冒泡阶段处理，与旧行为一致。
         else handled = false;
       }
     }
@@ -121,6 +134,7 @@ export function initShortcuts() {
       return;
     }
     if (event.key === 'Escape' && state.questionOpen) {
+      if (event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       closeQuestion();
       editor?.focus();
@@ -152,16 +166,6 @@ export function initShortcuts() {
     }
     const editing = isEditableTarget(event.target);
     const dialogOpen = Boolean(document.querySelector('dialog[open]'));
-    if (matchesAction(event, 'goto.definition')) {
-      event.preventDefault();
-      gotoDefinition();
-      return;
-    }
-    if (matchesAction(event, 'goto.references')) {
-      event.preventDefault();
-      gotoReferences();
-      return;
-    }
     if (event.key.toLowerCase() === 'c' && !editing && !dialogOpen && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       event.preventDefault();
       openQuestion();

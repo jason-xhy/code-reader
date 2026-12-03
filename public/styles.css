@@ -926,6 +926,11 @@ input[readonly] { color: #8391a4; background: #111821; }
 .vim-help-body section { margin-bottom: 14px; }
 .vim-help-body h3 { margin: 0 0 6px; color: #80b7f6; font-size: 11px; letter-spacing: .5px; }
 .vim-help-body p { margin: 0; color: #bec9d6; font-size: 12px; line-height: 2; }
+.vim-help-keymap { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 255px), 1fr)); gap: 6px 16px; margin: 6px 0 0; font-size: 12px; }
+.vim-help-keymap > div { padding: 5px 0; border-bottom: 1px solid var(--border); }
+.vim-help-keymap dt { margin-bottom: 4px; color: #bec9d6; }
+.vim-help-keymap dd { margin: 0; }
+.vim-help-keymap dd span:not(:empty) { display: block; margin-top: 3px; color: #9baabd; overflow-wrap: anywhere; }
 .vim-help-note { border-top: 1px solid var(--border); padding-top: 12px; }
 .vim-help-note p { color: #d8b98a; }
 

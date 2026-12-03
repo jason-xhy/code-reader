@@ -429,19 +429,14 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   let quickpickGPressedAt = 0;
 
   Vim.defineAction('readerGotoDefinition', () => onGotoDefinition());
-  Vim.mapCommand('gd', 'action', 'readerGotoDefinition', undefined, { context: 'normal' });
   Vim.defineAction('readerGotoReferences', () => onGotoReferences());
-  Vim.mapCommand('gr', 'action', 'readerGotoReferences', undefined, { context: 'normal' });
   Vim.defineAction('readerAskLine', () => onAsk());
-  Vim.mapCommand('\\c', 'action', 'readerAskLine', undefined, { context: 'normal' });
   Vim.defineAction('readerFocusTree', () => {
     if (typeof onFocusTree === 'function') onFocusTree();
   });
-  Vim.mapCommand('\\e', 'action', 'readerFocusTree', undefined, { context: 'normal' });
   Vim.defineAction('readerWorkspaceSearch', () => {
     if (typeof onWorkspaceSearch === 'function') onWorkspaceSearch();
   });
-  Vim.mapCommand('\\s', 'action', 'readerWorkspaceSearch', undefined, { context: 'normal' });
 
   // Ctrl-o / Ctrl-i：优先走应用级跳转栈（跨文件 gd/gr 有效）；栈空时回退到
   // codemirror-vim 自带的 jumplist（G/gg/搜索等 vim 动作）。
@@ -460,19 +455,42 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
       if (!handled) runVimJump('<C-o>', 'readerJumpBack');
     }).catch((error) => { document.getElementById('source-status').textContent = `跳回失败：${error.message}`; });
   });
-  Vim.mapCommand('<C-o>', 'action', 'readerJumpBack', undefined, { context: 'normal' });
   Vim.defineAction('readerJumpForward', () => {
     Promise.resolve(typeof onJumpForward === 'function' && onJumpForward()).then((handled) => {
       if (!handled) runVimJump('<C-i>', 'readerJumpForward');
     }).catch((error) => { document.getElementById('source-status').textContent = `前进失败：${error.message}`; });
   });
-  Vim.mapCommand('<C-i>', 'action', 'readerJumpForward', undefined, { context: 'normal' });
+  function mapReaderNormalKeys() {
+    for (const [key, action] of [
+      ['gd', 'readerGotoDefinition'],
+      ['gr', 'readerGotoReferences'],
+      ['\\c', 'readerAskLine'],
+      ['\\e', 'readerFocusTree'],
+      ['\\s', 'readerWorkspaceSearch'],
+      ['<C-o>', 'readerJumpBack'],
+      ['<C-i>', 'readerJumpForward'],
+    ]) {
+      Vim.mapCommand(key, 'action', action, undefined, { context: 'normal' });
+    }
+  }
+  mapReaderNormalKeys();
+  // The Vim library clears application mappings along with session mappings.
+  Vim.defineEx('mapclear', 'mapc', () => {
+    Vim.mapclear();
+    mapReaderNormalKeys();
+  });
+  Vim.defineEx('nmapclear', 'nmapc', () => {
+    Vim.mapclear('normal');
+    mapReaderNormalKeys();
+  });
 
-  Vim.defineEx('ask', 'ask', () => onAsk());
+  // The Ex prompt focuses the editor when it closes. Open these panes after that handoff.
+  const afterExPrompt = (open) => () => queueMicrotask(open);
+  Vim.defineEx('ask', 'ask', afterExPrompt(() => onAsk()));
   Vim.defineEx('gd', 'gd', () => onGotoDefinition());
   Vim.defineEx('gr', 'gr', () => onGotoReferences());
-  Vim.defineEx('grep', 'grep', () => onWorkspaceSearch());
-  Vim.defineEx('search', 'search', () => onWorkspaceSearch());
+  Vim.defineEx('grep', 'grep', afterExPrompt(() => onWorkspaceSearch()));
+  Vim.defineEx('search', 'search', afterExPrompt(() => onWorkspaceSearch()));
   Vim.defineEx('help', 'h', () => {
     if (typeof onHelp === 'function') onHelp();
   });
@@ -485,9 +503,9 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   Vim.defineEx('edit', 'edit', (cm, params) => openExFile(params));
   Vim.defineEx('vi', 'vi', (cm, params) => openExFile(params));
   Vim.defineEx('vsplit', 'vs', (cm, params) => openExFile(params));
-  Vim.defineEx('tree', 'tree', () => {
+  Vim.defineEx('tree', 'tree', afterExPrompt(() => {
     if (typeof onFocusTree === 'function') onFocusTree();
-  });
+  }));
   // 快捷键改绑与阅读路径列表：与左下角「快捷键」/ Ctrl+Alt+R 同一条能力路径。
   Vim.defineEx('keys', 'keys', () => {
     if (typeof onKeymap === 'function') onKeymap();
@@ -495,9 +513,9 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   Vim.defineEx('keymap', 'keymap', () => {
     if (typeof onKeymap === 'function') onKeymap();
   });
-  Vim.defineEx('trail', 'trail', () => {
+  Vim.defineEx('trail', 'trail', afterExPrompt(() => {
     if (typeof onReadingTrail === 'function') onReadingTrail();
-  });
+  }));
 
   const EX_COMMAND_NAMES = [
     'ask', 'colorscheme', 'e', 'edit', 'gd', 'gr', 'grep', 'help', 'keymap', 'keys', 'map',
@@ -574,14 +592,35 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   }, true);
 
   const appKeymap = Prec.highest(keymap.of([
-    ...['o', 'i'].map((key) => ({
-      key: `Ctrl-${key}`,
+    // 避免 CodeMirror 默认键表抢先处理 Vim 跳转、滚动、数字修改和块选择。
+    ...[
+      ['Ctrl-o', '<C-o>'], ['Ctrl-i', '<C-i>'], ['Ctrl-f', '<C-f>'],
+      ['Ctrl-b', '<C-b>'], ['Ctrl-d', '<C-d>'], ['Ctrl-a', '<C-a>'],
+      ['Ctrl-e', '<C-e>'], ['Ctrl-v', '<C-v>'],
+      ['Shift-Backspace', '<S-BS>'], ['Home', '<Home>'], ['End', '<End>'],
+      ['Enter', '<CR>'],
+    ].map(([key, vimKey]) => ({
+      key,
       run: () => {
         if (vimTypingMode(view)) return false;
-        Vim.handleKey(getCM(view), `<C-${key}>`, 'normal');
-        return true;
+        return Boolean(Vim.handleKey(getCM(view), vimKey, 'normal'));
       },
     })),
+    ...['o', 't', 'd'].map((key) => ({
+      key: `Ctrl-${key}`,
+      run: () => {
+        if (!vimTypingMode(view)) return false;
+        return Boolean(Vim.handleKey(getCM(view), `<C-${key}>`, 'insert'));
+      },
+    })),
+    {
+      key: 'Escape',
+      run: () => {
+        const cm = getCM(view);
+        if (!cm?.state.vim?.visualBlock) return false;
+        return Boolean(Vim.handleKey(cm, '<Esc>', 'normal'));
+      },
+    },
     {
       key: 'Ctrl-]',
       run: () => {
@@ -1103,7 +1142,7 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   function quickpickKeydown(event) {
     const items = state.quickpickItems;
     if (!items) return false;
-    if (event.defaultPrevented) return true;
+    if (event.defaultPrevented || event.isComposing) return true;
     // 搜索输入框聚焦时，字符键属于输入（j/k/数字/Ctrl+d 等都不要当导航）；
     // 只保留列表导航键。
     const typing = event.target instanceof HTMLInputElement
@@ -1361,6 +1400,7 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
     isQuickpickOpen,
     closeQuickpick,
     quickpickKeydown,
+    isTyping: () => vimTypingMode(view),
     getCursor,
     getValue,
     show,
