@@ -13,7 +13,9 @@ mkdirSync(root);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const base = "http://127.0.0.1:8877";
 let chrome, socket;
-execFileSync("git", ["init", "-b", "main", root]);
+// git < 2.28 没有 `init -b`，用 symbolic-ref 指定初始分支（对空仓库同样有效）。
+execFileSync("git", ["init", root]);
+execFileSync("git", ["symbolic-ref", "HEAD", "refs/heads/main"], { cwd: root });
 for (const name of ["a.js", "b.js", "c.js", "example.js", "extra.js"])
   writeFileSync(
     path.join(root, name),

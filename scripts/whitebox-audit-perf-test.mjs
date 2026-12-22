@@ -117,7 +117,9 @@ try {
   await writeFile(path.join(repoDir, 'sub', 'empty.c'), '');
   await writeFile(path.join(repoDir, 'sub', 'bin.dat'), Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe]));
 
-  git(repoDir, ['init', '-b', 'main']);
+  // git < 2.28 没有 `init -b`，用 symbolic-ref 指定初始分支（对空仓库同样有效）。
+  git(repoDir, ['init']);
+  git(repoDir, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
   git(repoDir, ['add', 'sub/alpha.c', 'sub/empty.c']);
   git(repoDir, ['commit', '-m', 'init commit']);
   const firstHash = git(repoDir, ['rev-parse', '--short', 'HEAD']);

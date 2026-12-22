@@ -111,7 +111,9 @@ await writeFile(path.join(repoDir, 'arch', 'arm64', 'Kconfig'), 'source "Kconfig
 await writeFile(path.join(repoDir, 'arch', 'arm64', 'configs', 'demo_defconfig'), 'CONFIG_DEMO_DRV=y\n');
 await writeFile(path.join(docsDir, 'notes.md'), '# Notes\n\nBLACKBOX_DOC_TOKEN explains demo_helper.\n');
 
-git(repoDir, ['init', '-b', 'main']);
+// git < 2.28 没有 `init -b`，用 symbolic-ref 指定初始分支（对空仓库同样有效）。
+git(repoDir, ['init']);
+git(repoDir, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
 git(repoDir, ['add', '.']);
 git(repoDir, ['commit', '-m', 'bb initial commit']);
 const initialHash = git(repoDir, ['rev-parse', '--short', 'HEAD']);

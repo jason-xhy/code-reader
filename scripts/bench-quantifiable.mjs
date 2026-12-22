@@ -334,7 +334,9 @@ async function createFixtures() {
   }
 
   // Init git repo & create 3 commits so blame/history are realistic
-  git(repoDir, ['init', '-q', '-b', 'main']);
+  // git < 2.28 没有 `init -b`，用 symbolic-ref 指定初始分支（对空仓库同样有效）。
+  git(repoDir, ['init', '-q']);
+  git(repoDir, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
   git(repoDir, ['add', '-A']);
   git(repoDir, ['commit', '-q', '-m', 'Initial bench fixture']);
   const head1 = git(repoDir, ['rev-parse', '--short', 'HEAD']);
