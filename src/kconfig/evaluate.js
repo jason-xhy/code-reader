@@ -3,11 +3,57 @@
 // Kconfig 取值评估：语义对照 scripts/kconfig/symbol.c 的 sym_calc_value /
 // sym_calc_visibility 与 conf.c 的 defconfig 模式（conf_set_all_new_symbols(def_default)）。
 // 三值算术：n=0 < m=1 < y=2（min/max）。与 C 版的偏差在行内中文注释标注。
+import { statSync, watch as fsWatch } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 
 const TRI = { n: 0, m: 1, y: 2 };
 const TRI_TEXT = ['n', 'm', 'y'];
 const MAX_PASSES = 80;
+const INT_RE = /^-?\d+$/;
+const HEX_RE = /^(0[xX])?[0-9a-fA-F]+$/;
+const HEX_PREFIX_RE = /^0[xX][0-9a-fA-F]+$/;
+const NOT_SET_RE = /^#\s*CONFIG_([A-Za-z0-9_]+) is not set$/;
+const VALUE_RE = /^CONFIG_([A-Za-z0-9_]+)=(.*)$/;
+const QUOTED_RE = /^"((?:[^"\\]|\\.)*)"$/;
+
+const userValuesCache = new Map();
+const userValuesWatchers = new Map();
+const evalResultCache = new Map();
+const EVAL_CACHE_LIMIT = 24;
+
+function ensureDefconfigWatcher(defconfigPath) {
+  const dir = path.dirname(defconfigPath);
+  if (userValuesWatchers.has(dir)) return Boolean(userValuesWatchers.get(dir));
+  try {
+    const watcher = fsWatch(dir, { recursive: false }, (_event, filename) => {
+      if (!filename) {
+        for (const k of userValuesCache.keys()) if (k.startsWith(dir)) userValuesCache.delete(k);
+        return;
+      }
+      userValuesCache.delete(path.join(dir, String(filename)));
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+    watcher.on('error', () => {
+      try { watcher.close(); } catch { /* ignore */ }
+      userValuesWatchers.delete(dir);
+    });
+    userValuesWatchers.set(dir, watcher);
+    return true;
+  } catch {
+    userValuesWatchers.set(dir, null);
+    return false;
+  }
+}
+
+function statSig(target) {
+  try {
+    const info = statSync(target, { bigint: true });
+    return `${info.mtimeNs}:${info.size}:${info.ino}`;
+  } catch {
+    return '-';
+  }
+}
 
 // ---- defconfig 用户值 ----
 
@@ -15,53 +61,66 @@ const MAX_PASSES = 80;
 // `# CONFIG_X is not set` → 'n'；CONFIG_X=y/m；CONFIG_X="str"（去引号去转义）；
 // int/hex 校验数字合法性。未知符号按 conf 的 warning 处理（跳过）。
 export async function readUserValues(defconfigPath, model, warnings = []) {
-  let content;
-  try {
-    content = await readFile(defconfigPath, 'utf8');
-  } catch {
-    warnings.push(`defconfig 读取失败：${defconfigPath}`);
-    return;
-  }
-  let unknown = 0;
-  for (const raw of content.split('\n')) {
-    const line = raw.trim();
-    let match = /^#\s*CONFIG_([A-Za-z0-9_]+) is not set$/.exec(line);
-    if (match) {
-      const entry = model.symbols.get(match[1]);
-      if (!entry) {
-        unknown += 1;
+  const sig = statSig(defconfigPath);
+  let entries = userValuesCache.get(defconfigPath);
+  if (!entries || entries.sig !== sig) {
+    let content;
+    try {
+      content = await readFile(defconfigPath, 'utf8');
+    } catch {
+      warnings.push(`defconfig 读取失败：${defconfigPath}`);
+      return;
+    }
+    const parsed = [];
+    for (const raw of content.split('\n')) {
+      const line = raw.trim();
+      let match = NOT_SET_RE.exec(line);
+      if (match) {
+        parsed.push([match[1], 'n', true]);
         continue;
       }
-      entry.user = 'n';
-      continue;
+      match = VALUE_RE.exec(line);
+      if (match) parsed.push([match[1], match[2], false]);
     }
-    match = /^CONFIG_([A-Za-z0-9_]+)=(.*)$/.exec(line);
-    if (!match) continue;
-    const [, name, rawValue] = match;
+    entries = { sig, parsed };
+    userValuesCache.set(defconfigPath, entries);
+    while (userValuesCache.size > 32) userValuesCache.delete(userValuesCache.keys().next().value);
+  }
+  const userSig = `${defconfigPath}:${entries.sig}`;
+  if (model._userValuesSig === userSig && model._lastEvalResult) return;
+  if (model._userValuesSig && model._userValuesSig !== userSig) {
+    for (const sym of model.symbols.values()) sym.user = undefined;
+    for (const choice of model.choices) choice.userMember = undefined;
+  }
+  model._userValuesSig = userSig;
+  model._lastEvalResult = null;
+  let unknown = 0;
+  for (let i = 0; i < entries.parsed.length; i += 1) {
+    const [name, rawValue, isNotSet] = entries.parsed[i];
     const entry = model.symbols.get(name);
     if (!entry) {
       unknown += 1;
       continue;
     }
-    let value = rawValue;
+    if (isNotSet) {
+      entry.user = 'n';
+      continue;
+    }
     if (entry.type === 'bool' || entry.type === 'tristate') {
-      if (value === 'y' || value === 'm' || value === 'n') entry.user = value;
-      else warnings.push(`符号 ${name} 的用户值无效：${value}`);
+      if (rawValue === 'y' || rawValue === 'm' || rawValue === 'n') entry.user = rawValue;
+      else warnings.push(`符号 ${name} 的用户值无效：${rawValue}`);
       continue;
     }
     if (entry.type === 'string') {
-      const quoted = /^"((?:[^"\\]|\\.)*)"$/.exec(value);
-      if (quoted) entry.user = quoted[1].replace(/\\(["\\])/g, '$1');
-      else entry.user = value;
+      const quoted = QUOTED_RE.exec(rawValue);
+      entry.user = quoted ? quoted[1].replace(/\\(["\\])/g, '$1') : rawValue;
       continue;
     }
     if (entry.type === 'int' || entry.type === 'hex') {
-      const valid = entry.type === 'int' ? /^-?\d+$/.test(value) : /^(0[xX])?[0-9a-fA-F]+$/.test(value);
-      if (valid) entry.user = value;
-      else warnings.push(`符号 ${name} 的数字用户值无效：${value}`);
-      continue;
+      const valid = entry.type === 'int' ? INT_RE.test(rawValue) : HEX_RE.test(rawValue);
+      if (valid) entry.user = rawValue;
+      else warnings.push(`符号 ${name} 的数字用户值无效：${rawValue}`);
     }
-    // unknown 类型（choice 名/未定义符号）：忽略。
   }
   if (unknown > 0) warnings.push(`defconfig 引用了 ${unknown} 个 Kconfig 未定义的符号（已忽略）`);
 }
@@ -147,13 +206,8 @@ export class Evaluator {
     if (expr.t === 'cmp') {
       const left = this.stringOf(expr.l);
       const right = this.stringOf(expr.r);
-      const numeric = (string) => {
-        if (/^-?\d+$/.test(string)) return Number(string);
-        if (/^0[xX][0-9a-fA-F]+$/.test(string)) return Number(string);
-        return null;
-      };
-      const l = numeric(left);
-      const r = numeric(right);
+      const l = INT_RE.test(left) || HEX_PREFIX_RE.test(left) ? Number(left) : null;
+      const r = INT_RE.test(right) || HEX_PREFIX_RE.test(right) ? Number(right) : null;
       let result;
       if (l !== null && r !== null) result = l === r ? 0 : l < r ? -1 : 1;
       else result = left === right ? 0 : left < right ? -1 : 1;
@@ -320,10 +374,9 @@ export class Evaluator {
       // int/hex 的默认值不合法（如 $(shell) 失败展开成 'n'）时按 conf 的
       // sym_string_valid 语义跳过该 default，落到下一条件/default。
       if ((entry.type === 'int' || entry.type === 'hex')) {
-        const valid = entry.type === 'int' ? /^-?\d+$/.test(value) : /^(0[xX])?[0-9a-fA-F]+$/.test(value);
+        const valid = entry.type === 'int' ? INT_RE.test(value) : HEX_RE.test(value);
         if (!valid) continue;
       }
-      this.checkRange(entry, value);
       return { value, write };
     }
     return { value: '', write };
@@ -376,10 +429,134 @@ export class Evaluator {
     return changed;
   }
 
+  collectExprDeps(expr, out) {
+    if (!expr) return;
+    if (expr.t === 'sym') {
+      if (expr.name !== 'y' && expr.name !== 'n') out.add(expr.name);
+      return;
+    }
+    if (expr.t === 'not') this.collectExprDeps(expr.e, out);
+    else if (expr.t === 'and' || expr.t === 'or' || expr.t === 'cmp') {
+      this.collectExprDeps(expr.l, out);
+      this.collectExprDeps(expr.r, out);
+    }
+  }
+
+  buildDependents() {
+    const deps = new Map();
+    const link = (source, target) => {
+      let list = deps.get(source);
+      if (!list) {
+        list = [];
+        deps.set(source, list);
+      }
+      list.push(target);
+    };
+    for (const name of this.model.order) {
+      const entry = this.model.symbols.get(name);
+      const sources = new Set();
+      if (entry.dirDep) this.collectExprDeps(entry.dirDep, sources);
+      for (const p of entry.prompts) this.collectExprDeps(p.cond, sources);
+      for (const d of entry.defaults) {
+        this.collectExprDeps(d.expr, sources);
+        this.collectExprDeps(d.cond, sources);
+      }
+      for (const d of entry.choiceDefaults) {
+        sources.add(d.name);
+        this.collectExprDeps(d.cond, sources);
+      }
+      for (const item of this.revSelects.get(name) || []) {
+        sources.add(item.from);
+        this.collectExprDeps(item.cond, sources);
+      }
+      for (const item of this.revImplies.get(name) || []) {
+        sources.add(item.from);
+        this.collectExprDeps(item.cond, sources);
+      }
+      if (entry.isChoiceMember && entry.choice) sources.add(entry.choice.name);
+      if (entry.isChoice && entry.members) {
+        for (const m of entry.members) sources.add(m.name);
+      }
+      if (sources.has('m')) sources.add('MODULES');
+      for (const src of sources) link(src, name);
+    }
+    return deps;
+  }
+
+  evalOne(entry) {
+    const name = entry.name;
+    if (entry.isChoice) {
+      const result = this.calcChoice(entry);
+      const changed = (this.tri.get(name) || 0) !== result.value;
+      this.tri.set(name, result.value);
+      this.write.set(name, false);
+      return changed;
+    }
+    if (entry.type === 'bool' || entry.type === 'tristate') {
+      const result = this.calcTriSymbol(entry);
+      const changed = (this.tri.get(name) || 0) !== result.value;
+      this.tri.set(name, result.value);
+      this.text.set(name, TRI_TEXT[result.value]);
+      this.write.set(name, result.write);
+      return changed;
+    }
+    if (entry.type === 'string' || entry.type === 'int' || entry.type === 'hex') {
+      const result = this.calcStringSymbol(entry);
+      const changed = (this.text.get(name) ?? '') !== result.value;
+      this.text.set(name, result.value);
+      this.tri.set(name, 0);
+      this.write.set(name, result.write);
+      return changed;
+    }
+    this.tri.set(name, 0);
+    this.write.set(name, false);
+    return false;
+  }
+
   run() {
-    for (let index = 0; index < MAX_PASSES; index += 1) {
-      const changed = this.pass();
-      if (!changed) break;
+    // Initial pass computes every choice + symbol; subsequent updates only visit dirty dependents.
+    const dependents = this.buildDependents();
+    const queue = [];
+    const queued = new Set();
+    const enqueue = (name) => {
+      if (queued.has(name) || !this.model.symbols.has(name)) return;
+      queued.add(name);
+      queue.push(name);
+    };
+    const changedInitial = [];
+    for (const choice of this.model.choices) {
+      if (this.evalOne(choice)) changedInitial.push(choice.name);
+    }
+    for (const name of this.model.order) {
+      const entry = this.model.symbols.get(name);
+      if (entry.isChoice) continue;
+      if (this.evalOne(entry)) changedInitial.push(name);
+    }
+    for (const name of changedInitial) {
+      for (const dep of dependents.get(name) || []) enqueue(dep);
+    }
+    const maxOps = Math.max(1000, this.model.order.length * MAX_PASSES);
+    let ops = 0;
+    let head = 0;
+    while (head < queue.length && ops < maxOps) {
+      const name = queue[head++];
+      queued.delete(name);
+      ops += 1;
+      const entry = this.model.symbols.get(name);
+      if (!entry) continue;
+      if (this.evalOne(entry)) {
+        for (const dep of dependents.get(name) || []) enqueue(dep);
+        if (entry.isChoice && entry.members) {
+          for (const member of entry.members) enqueue(member.name);
+        }
+      }
+    }
+    // Check range warnings once after convergence (avoids duplicate warnings across passes).
+    for (const name of this.model.order) {
+      const entry = this.model.symbols.get(name);
+      if (entry.type === 'int' || entry.type === 'hex') {
+        this.checkRange(entry, this.text.get(name) ?? '');
+      }
     }
   }
 
@@ -404,6 +581,20 @@ export class Evaluator {
 }
 
 export function evaluateKconfig(model) {
+  const cacheKey = model.sourceSig && model._userValuesSig
+    ? `${model.sourceSig}\0${model._userValuesSig}`
+    : null;
+  if (cacheKey) {
+    if (model._lastEvalResult && model._lastEvalKey === cacheKey) {
+      return model._lastEvalResult;
+    }
+    const cached = evalResultCache.get(cacheKey);
+    if (cached) {
+      model._lastEvalKey = cacheKey;
+      model._lastEvalResult = cached;
+      return cached;
+    }
+  }
   // conf_read 的 choice 用户选择：成员用户值为 y 的记为 choice.userMember。
   for (const choice of model.choices) {
     for (const member of choice.members || []) {
@@ -415,11 +606,20 @@ export function evaluateKconfig(model) {
   }
   const evaluator = new Evaluator(model);
   evaluator.run();
-  return {
-    values: evaluator.values(),
-    warnings: model.warnings,
+  const result = {
+    values: Object.freeze(evaluator.values()),
+    warnings: Object.freeze(model.warnings.slice()),
     mainmenu: model.mainmenu,
   };
+  if (cacheKey) {
+    model._lastEvalKey = cacheKey;
+    model._lastEvalResult = result;
+    evalResultCache.set(cacheKey, result);
+    while (evalResultCache.size > EVAL_CACHE_LIMIT) {
+      evalResultCache.delete(evalResultCache.keys().next().value);
+    }
+  }
+  return result;
 }
 
 // ---- 输出格式化 ----

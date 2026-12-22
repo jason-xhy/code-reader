@@ -4,8 +4,80 @@
 // flex/bison），让缺少 make/flex/bison 的宿主机（如 macOS）也能解析内核配置。
 // 语言与评估语义对照 scripts/kconfig（parser.y / symbol.c / conf.c / confdata.c），
 // 有偏差处以中文注释标注。
+import { realpathSync, statSync, watch as fsWatch } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+
+function statSig(target) {
+  try {
+    const info = statSync(target, { bigint: true });
+    return `${info.mtimeNs}:${info.size}:${info.ino}`;
+  } catch {
+    return '-';
+  }
+}
+
+function isInsideRoot(root, target) {
+  const rel = path.relative(root, target);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+const kconfigTreeCache = new Map();
+const KCONFIG_TREE_CACHE_LIMIT = 16;
+const kconfigWatchers = new Map();
+const kconfigVersions = new Map();
+
+function ensureKconfigWatcher(root) {
+  if (kconfigWatchers.has(root)) return Boolean(kconfigWatchers.get(root));
+  try {
+    const watcher = fsWatch(root, { recursive: process.platform === 'darwin' }, (_event, filename) => {
+      if (!filename || /Kconfig|Makefile/i.test(String(filename))) {
+        kconfigVersions.set(root, (kconfigVersions.get(root) || 0) + 1);
+        for (const key of kconfigTreeCache.keys()) {
+          if (key.startsWith(`${root}\0`)) kconfigTreeCache.delete(key);
+        }
+      }
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+    watcher.on('error', () => {
+      try { watcher.close(); } catch { /* ignore */ }
+      kconfigWatchers.delete(root);
+    });
+    kconfigWatchers.set(root, watcher);
+    return true;
+  } catch {
+    kconfigWatchers.set(root, null);
+    return false;
+  }
+}
+
+function cloneModelForEval(base) {
+  const model = new KconfigModel();
+  model.mainmenu = base.mainmenu;
+  model.warnings = base.warnings.slice();
+  model.order = base.order.slice();
+  model.sourceSig = base.sourceSig;
+  for (const name of base.order) {
+    const src = base.symbols.get(name);
+    model.symbols.set(name, {
+      ...src,
+      user: undefined,
+      userMember: undefined,
+      choice: null,
+      members: null,
+    });
+  }
+  for (const srcChoice of base.choices) {
+    const choice = model.symbols.get(srcChoice.name);
+    choice.members = (srcChoice.members || []).map((m) => {
+      const cloned = model.symbols.get(m.name);
+      if (cloned) cloned.choice = choice;
+      return cloned;
+    }).filter(Boolean);
+    model.choices.push(choice);
+  }
+  return model;
+}
 
 // ---- 表达式 ----
 // AST：{t:'sym',name} | {t:'str',value} | {t:'not',e} | {t:'and'|'or',l,r}
@@ -143,29 +215,40 @@ class Preprocessor {
     return true;
   }
 
-  // 展开 $(...)：嵌套括号配平；变量递归展开；未知函数 → 'n'。
-  expand(text) {
+  // 展开 $(...)：嵌套括号配平；变量递归展开；循环/深度/长度上限保护；未知函数 → 'n'。
+  expand(text, depth = 0, expanding = new Set()) {
+    const MAX_EXPAND_DEPTH = 16;
+    const MAX_EXPAND_LEN = 64 * 1024;
+    if (depth > MAX_EXPAND_DEPTH) {
+      this.note('宏展开递归深度超限，已截断');
+      return '';
+    }
     let output = '';
     let rest = String(text || '');
     for (;;) {
       const start = rest.indexOf('$(');
       if (start === -1) break;
       output += rest.slice(0, start);
-      let depth = 1;
+      if (output.length > MAX_EXPAND_LEN) {
+        this.note('宏展开长度超限，已截断');
+        return output.slice(0, MAX_EXPAND_LEN);
+      }
+      let parenDepth = 1;
       let index = start + 2;
-      while (index < rest.length && depth > 0) {
-        if (rest[index] === '(') depth += 1;
-        else if (rest[index] === ')') depth -= 1;
+      while (index < rest.length && parenDepth > 0) {
+        if (rest[index] === '(') parenDepth += 1;
+        else if (rest[index] === ')') parenDepth -= 1;
         index += 1;
       }
-      if (depth !== 0) return output + rest;
-      output += this.expandCall(rest.slice(start + 2, index - 1));
+      if (parenDepth !== 0) return output + rest;
+      output += this.expandCall(rest.slice(start + 2, index - 1), depth + 1, expanding);
       rest = rest.slice(index);
     }
-    return output + rest;
+    const result = output + rest;
+    return result.length > MAX_EXPAND_LEN ? result.slice(0, MAX_EXPAND_LEN) : result;
   }
 
-  expandCall(inner) {
+  expandCall(inner, depth = 0, expanding = new Set()) {
     const comma = inner.indexOf(',');
     const name = (comma === -1 ? inner : inner.slice(0, comma)).trim();
     if (UNRUNNABLE_FUNCTION_RE.test(name)) {
@@ -175,7 +258,15 @@ class Preprocessor {
     if (name === 'error-if' || name === 'warning-if' || name === 'info' || name === 'filename' || name === 'lineno') {
       return '';
     }
-    if (this.variables.has(name)) return this.expand(this.variables.get(name));
+    if (this.variables.has(name)) {
+      if (expanding.has(name)) {
+        this.note(`检测到循环宏展开 \`$(${name})\`，已跳过`);
+        return '';
+      }
+      const next = new Set(expanding);
+      next.add(name);
+      return this.expand(this.variables.get(name), depth + 1, next);
+    }
     this.note(`\`$(${name})\` 未定义，按空串展开`);
     return '';
   }
@@ -282,7 +373,39 @@ function splitIfCondition(rest) {
 }
 
 // 解析整棵 Kconfig 树（根 Kconfig 起，source 原地递归，同文件最多重复载 3 次）。
+// 按 (root, arch) + 所有已加载 Kconfig/Makefile 的 (mtimeNs, size, ino) 签名缓存。
 export async function parseKconfigTree(root, { arch = '' } = {}) {
+  const cacheKey = `${root}\0${arch}`;
+  const cached = kconfigTreeCache.get(cacheKey);
+  if (cached) {
+    let valid = true;
+    for (let i = 0; i < cached.deps.length; i += 1) {
+      const dep = cached.deps[i];
+      if (statSig(dep.path) !== dep.sig) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      return cached.model;
+    }
+    kconfigTreeCache.delete(cacheKey);
+  }
+  let realRoot;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    realRoot = path.resolve(root);
+  }
+  const deps = [];
+  const seenDeps = new Set();
+  const trackDep = (filePath) => {
+    if (seenDeps.has(filePath)) return;
+    seenDeps.add(filePath);
+    deps.push({ path: filePath, sig: statSig(filePath) });
+  };
+  trackDep(path.join(realRoot, 'Makefile'));
+
   const model = new KconfigModel();
   const preprocessor = new Preprocessor({
     srctree: '.',
@@ -354,6 +477,7 @@ export async function parseKconfigTree(root, { arch = '' } = {}) {
     const count = loadCounts.get(absolute) || 0;
     if (count >= MAX_LOADS_PER_FILE) return;
     loadCounts.set(absolute, count + 1);
+    trackDep(absolute);
     let content;
     try {
       content = await readFile(absolute, 'utf8');
@@ -491,12 +615,23 @@ export async function parseKconfigTree(root, { arch = '' } = {}) {
       closeDefinition();
       const sourcePath = (parseQuoted(rest)?.text ?? (rest.split(/\s+/)[0] || '')).replace(/^\.\//, '');
       if (!sourcePath) return;
-      const absolute = path.resolve(root, sourcePath);
-      if (!absolute.startsWith(`${path.resolve(root)}${path.sep}`)) {
+      const absolute = path.resolve(realRoot, sourcePath);
+      if (!isInsideRoot(realRoot, absolute)) {
         model.warnings.push(`source 路径越界，已跳过：${sourcePath}`);
         return;
       }
-      await loadFile(absolute);
+      let resolved;
+      try {
+        resolved = realpathSync(absolute);
+      } catch {
+        model.warnings.push(`Kconfig 文件不存在，已跳过：${sourcePath}`);
+        return;
+      }
+      if (!isInsideRoot(realRoot, resolved)) {
+        model.warnings.push(`source 符号链接越界，已跳过：${sourcePath}`);
+        return;
+      }
+      await loadFile(resolved);
       return;
     }
     if (keyword === 'mainmenu') {
@@ -622,6 +757,11 @@ export async function parseKconfigTree(root, { arch = '' } = {}) {
   }
 
   model.warnings.push(...preprocessor.warnings);
+  model.sourceSig = deps.map((d) => `${d.path}:${d.sig}`).join('|');
+  kconfigTreeCache.set(cacheKey, { model, deps, ver: kconfigVersions.get(root) || 0 });
+  while (kconfigTreeCache.size > KCONFIG_TREE_CACHE_LIMIT) {
+    kconfigTreeCache.delete(kconfigTreeCache.keys().next().value);
+  }
   return model;
 }
 

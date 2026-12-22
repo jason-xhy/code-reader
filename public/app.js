@@ -73,6 +73,7 @@ import {
   loadEditorEnv,
   loadEditorProfile,
   renderNvimShortcuts,
+  setEditorTheme,
 } from './features/editor-mode.js';
 import { initDialogsFeature } from './features/dialogs.js';
 import { initKeymapFeature, openKeymapDialog } from './features/keymap.js';
@@ -342,6 +343,7 @@ const editorInstance = createEditor({
   onReadingTrail() {
     return openReadingTrailPicker();
   },
+  onColorScheme: setEditorTheme,
   theme: state.theme,
 });
 setEditor(editorInstance);

@@ -462,7 +462,8 @@
       </section>
       <section>
         <h3>内置 Vim 会话映射</h3>
-        <p><kbd>:nnoremap zz j</kbd> 把普通模式的 <kbd>zz</kbd> 临时改成下移一行。<kbd>:nmapclear</kbd> 清除本页所有普通模式自定义映射，重新加载页面也会清除会话映射。应用快捷键另见上方的 <kbd>:keys</kbd> 设置。</p>
+        <p><kbd>:nnoremap zz j</kbd> 把普通模式的 <kbd>zz</kbd> 临时改成下移一行。<kbd>:nmap zz</kbd> 查询，<kbd>:nunmap zz</kbd> 取消该键，<kbd>:nmapclear</kbd> 清除本页的普通模式映射。重新加载页面也会清除会话映射。应用快捷键另见上方的 <kbd>:keys</kbd> 设置。</p>
+        <p><kbd>:iunmap</kbd>、<kbd>:vunmap</kbd>、<kbd>:ounmap</kbd> 分别取消插入、可视、等待操作符移动时的映射。内置 Vim 提供 <kbd>:xmap</kbd> 及 <kbd>:xunmap</kbd>，与 <kbd>:vmap</kbd> 系列操作同一可视模式。本地 Vim 的 Select 模式由本地编辑器管理。</p>
       </section>
       <section>
         <h3>本应用扩展</h3>

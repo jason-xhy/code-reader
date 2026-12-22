@@ -144,7 +144,8 @@ class LspClient {
     this.args = args;
     this.nextId = 1;
     this.pending = new Map();
-    this.buffer = Buffer.alloc(0);
+    this.chunks = [];
+    this.bufferedLength = 0;
     this.child = null;
     this.dead = false;
   }
@@ -161,22 +162,60 @@ class LspClient {
     return this;
   }
 
+  #flattenBuffer() {
+    if (this.chunks.length === 0) return Buffer.alloc(0);
+    if (this.chunks.length > 1) {
+      this.chunks = [Buffer.concat(this.chunks, this.bufferedLength)];
+    }
+    return this.chunks[0];
+  }
+
+  #consume(count) {
+    let remaining = count;
+    while (remaining > 0 && this.chunks.length) {
+      const head = this.chunks[0];
+      if (head.length <= remaining) {
+        this.chunks.shift();
+        remaining -= head.length;
+        this.bufferedLength -= head.length;
+      } else {
+        this.chunks[0] = head.subarray(remaining);
+        this.bufferedLength -= remaining;
+        remaining = 0;
+      }
+    }
+  }
+
   #onData(chunk) {
-    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+    const MAX_LSP_MESSAGE_BYTES = 32 * 1024 * 1024;
+    this.chunks.push(chunk);
+    this.bufferedLength += chunk.length;
     for (;;) {
-      const headerEnd = this.buffer.indexOf('\r\n\r\n');
-      if (headerEnd === -1) return;
-      const header = this.buffer.subarray(0, headerEnd).toString('latin1');
+      const view = this.#flattenBuffer();
+      const headerEnd = view.indexOf('\r\n\r\n');
+      if (headerEnd === -1) {
+        if (view.length > 64 * 1024) {
+          this.chunks = [];
+          this.bufferedLength = 0;
+        }
+        return;
+      }
+      const header = view.subarray(0, headerEnd).toString('latin1');
       const match = /content-length:\s*(\d+)/i.exec(header);
       if (!match) {
-        this.buffer = this.buffer.subarray(headerEnd + 4);
+        this.#consume(headerEnd + 4);
         continue;
       }
       const length = Number(match[1]);
+      if (!Number.isSafeInteger(length) || length < 0 || length > MAX_LSP_MESSAGE_BYTES) {
+        this.#consume(headerEnd + 4);
+        this.#failAll(new Error('LSP 消息超过最大长度限制'));
+        return;
+      }
       const bodyStart = headerEnd + 4;
-      if (this.buffer.length < bodyStart + length) return;
-      const raw = this.buffer.subarray(bodyStart, bodyStart + length).toString('utf8');
-      this.buffer = this.buffer.subarray(bodyStart + length);
+      if (view.length < bodyStart + length) return;
+      const raw = view.subarray(bodyStart, bodyStart + length).toString('utf8');
+      this.#consume(bodyStart + length);
       let message;
       try {
         message = JSON.parse(raw);
@@ -409,6 +448,7 @@ class LspSession {
       if (oldest) {
         this.client.notify('textDocument/didClose', { textDocument: { uri: this.openDocuments.get(oldest) } });
         this.openDocuments.delete(oldest);
+        this.openDocumentsVersions.delete(oldest);
         this.syncedHashes.delete(oldest);
       }
     }
@@ -455,7 +495,7 @@ function normalizeLocations(result, root) {
     const absolute = fileUriToPath(uri);
     if (!absolute || !range) continue;
     const relative = path.relative(root, absolute);
-    if (!relative || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
     locations.push({
       path: relative,
       line: range.start.line + 1,

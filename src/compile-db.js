@@ -1,5 +1,6 @@
 // one-shot: code-reader 应用源码（本项目固定模块，非 agent 探索脚本）; no-generalize: 编译数据库生成与 LSP 层强绑定
 // grill: 成品检索=skill 库无 code-reader 编译数据库成品; 输入固定=仓库根+文件列表+仓库 id; 步骤机械=探测/生成/清理固定路径; 判读固定=文件存在性; 失效场景=构造不出（仅本应用）
+import { existsSync, readFileSync, statSync, watch as fsWatch } from 'node:fs';
 import { access, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { dataPath } from './paths.js';
@@ -8,6 +9,40 @@ const lspDataRoot = dataPath('lsp');
 const SOURCE_EXTENSIONS = new Set(['.c', '.cc', '.cpp', '.cxx']);
 const CPP_EXTENSIONS = new Set(['.cc', '.cpp', '.cxx']);
 const FINGERPRINT_FILE = 'fingerprint.txt';
+const dbCache = new Map();
+const rootWatchers = new Map();
+const rootVersions = new Map();
+
+function ensureRootWatcher(root) {
+  if (rootWatchers.has(root)) return Boolean(rootWatchers.get(root));
+  try {
+    const watcher = fsWatch(root, { recursive: process.platform === 'darwin' }, () => {
+      rootVersions.set(root, (rootVersions.get(root) || 0) + 1);
+      for (const [id, entry] of dbCache) {
+        if (entry.root === root) dbCache.delete(id);
+      }
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+    watcher.on('error', () => {
+      try { watcher.close(); } catch { /* ignore */ }
+      rootWatchers.delete(root);
+    });
+    rootWatchers.set(root, watcher);
+    return true;
+  } catch {
+    rootWatchers.set(root, null);
+    return false;
+  }
+}
+
+function statSig(target) {
+  try {
+    const info = statSync(target, { bigint: true });
+    return `${info.mtimeNs}:${info.size}:${info.ino}`;
+  } catch {
+    return '-';
+  }
+}
 
 async function exists(target) {
   try {
@@ -39,19 +74,46 @@ async function writeAtomic(target, content) {
 // 仍可复用，整目录删除会把索引进度全部清零。
 export async function clearCompilationDatabase(id) {
   if (typeof id !== 'string' || !/^[a-z0-9-]+$/i.test(id)) return;
+  dbCache.delete(id);
   const directory = path.join(lspDataRoot, id);
   await rm(path.join(directory, 'compile_commands.json'), { force: true });
   await rm(path.join(directory, FINGERPRINT_FILE), { force: true });
 }
 
 export async function prepareCompilationDatabase(root, files, id, options = {}) {
-  if (await exists(path.join(root, 'compile_commands.json')) || await exists(path.join(root, '.ccls'))) {
-    return { directory: root, generated: false };
+  const arch = String(options.arch || process.env.KERNEL_ARCH || 'x86').replace(/[^a-z0-9_-]/gi, '');
+  const cached = dbCache.get(id);
+  if (cached && cached.root === root && cached.arch === arch) {
+    // Always verify statSig synchronously so same-ms deletion/modification invalidates immediately.
+    const rootDb = path.join(root, 'compile_commands.json');
+    const rootCcls = path.join(root, '.ccls');
+    const autoconfPath = path.join(root, 'include', 'generated', 'autoconf.h');
+    const kconfigHeader = path.join(root, 'include', 'linux', 'kconfig.h');
+    const target = path.join(lspDataRoot, id, 'compile_commands.json');
+    if (cached.rootDbSig === statSig(rootDb)
+      && cached.rootCclsSig === statSig(rootCcls)
+      && cached.autoSig === statSig(autoconfPath)
+      && cached.kconfigSig === statSig(kconfigHeader)
+      && cached.targetSig === statSig(target)) {
+      return { ...cached.result };
+    }
   }
+  const watcherActive = process.platform === 'darwin' && ensureRootWatcher(root);
+  const rootDb = path.join(root, 'compile_commands.json');
+  const rootCcls = path.join(root, '.ccls');
+  const autoconfPath = path.join(root, 'include', 'generated', 'autoconf.h');
+  const kconfigHeader = path.join(root, 'include', 'linux', 'kconfig.h');
   const directory = path.join(lspDataRoot, id);
   const target = path.join(directory, 'compile_commands.json');
-  // 架构优先级：kconfig 解析结果（用户设置）> 环境变量 > x86 默认。
-  const arch = String(options.arch || process.env.KERNEL_ARCH || 'x86').replace(/[^a-z0-9_-]/gi, '');
+  const fpPath = path.join(directory, FINGERPRINT_FILE);
+
+  const rootDbSig = statSig(rootDb);
+  const rootCclsSig = statSig(rootCcls);
+  if (rootDbSig !== '-' || rootCclsSig !== '-') {
+    const result = { directory: root, generated: false };
+    dbCache.set(id, { root, arch, watcherActive, ver: rootVersions.get(root) || 0, rootDbSig, rootCclsSig, autoSig: statSig(autoconfPath), kconfigSig: statSig(kconfigHeader), targetSig: statSig(target), result });
+    return { ...result };
+  }
   const includeDirs = [
     path.join(root, 'arch', arch, 'include'),
     path.join(root, 'arch', arch, 'include', 'generated'),
@@ -63,21 +125,20 @@ export async function prepareCompilationDatabase(root, files, id, options = {}) 
     path.join(root, 'include', 'generated', 'uapi'),
   ];
   const includeFlags = includeDirs.map((dir) => `-I${dir}`);
-  // 解析过配置的树注入 kconfig.h（内核真实编译的入口头，会包含 generated/autoconf.h
-  // 并提供 CONFIG_FOO_MODULE / __enabled 等宏）：clangd 由此获得全部 CONFIG 取值。
+  const autoSig = statSig(autoconfPath);
+  const kconfigSig = statSig(kconfigHeader);
   const forceIncludes = [];
-  const kconfigHeader = path.join(root, 'include', 'linux', 'kconfig.h');
-  if ((await exists(path.join(root, 'include', 'generated', 'autoconf.h'))) && (await exists(kconfigHeader))) {
+  if (autoSig !== '-' && kconfigSig !== '-') {
     forceIncludes.push('-include', kconfigHeader);
   }
 
-  // 指纹：仓库根 + 架构 + autoconf 注入与否。指纹不变时直接复用现有
-  // compile_commands.json，避免 LSP 会话重建时无谓重写（也避免指纹文件自身
-  // 的写放大）；变化才重新生成。
   const fingerprint = [root, arch, forceIncludes.length ? 'autoconf' : 'no-autoconf'].join('|');
-  if (await exists(target)) {
-    if ((await readTextFile(path.join(directory, FINGERPRINT_FILE))) === fingerprint) {
-      return { directory, generated: true };
+  const existingTargetSig = statSig(target);
+  if (existingTargetSig !== '-' && existsSync(fpPath)) {
+    if (readFileSync(fpPath, 'utf8') === fingerprint) {
+      const result = { directory, generated: true };
+      dbCache.set(id, { root, arch, watcherActive, ver: rootVersions.get(root) || 0, rootDbSig, rootCclsSig, autoSig, kconfigSig, targetSig: existingTargetSig, result });
+      return { ...result };
     }
   }
   await mkdir(directory, { recursive: true });
@@ -96,6 +157,8 @@ export async function prepareCompilationDatabase(root, files, id, options = {}) 
   }
 
   await writeAtomic(target, JSON.stringify(entries));
-  await writeAtomic(path.join(directory, FINGERPRINT_FILE), fingerprint);
-  return { directory, generated: true };
+  await writeAtomic(fpPath, fingerprint);
+  const result = { directory, generated: true };
+  dbCache.set(id, { root, arch, watcherActive, ver: rootVersions.get(root) || 0, rootDbSig, rootCclsSig, autoSig, kconfigSig, targetSig: statSig(target), result });
+  return { ...result };
 }

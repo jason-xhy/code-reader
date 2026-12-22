@@ -244,18 +244,14 @@ function evaluateExpression(text, values) {
 // 指令判定，不会产生误灰。
 function scanComment(text, open) {
   let state = open;
-  for (let index = 0; index < text.length; index += 1) {
-    if (state) {
-      if (text.startsWith('*/', index)) {
-        state = false;
-        index += 1;
-      }
-    } else if (text.startsWith('/*', index)) {
-      state = true;
-      index += 1;
-    }
+  let pos = 0;
+  for (;;) {
+    const marker = state ? '*/' : '/*';
+    const idx = text.indexOf(marker, pos);
+    if (idx === -1) return state;
+    state = !state;
+    pos = idx + 2;
   }
-  return state;
 }
 
 // 逻辑行：行尾奇数个反斜杠拼接下一行（行拼接先于注释处理）；start/end 为物理
@@ -296,8 +292,39 @@ function logicalLines(lines) {
 //   状态随栈帧保存，#endif 后外层继续），整个内层组都在外层区间内；外层
 //   分支正在置灰时内层分支不再单独置灰（外层区间已覆盖）。
 // 返回 [{ from, to }]（1 基行号、闭区间）。
+const RANGE_CACHE_LIMIT = 32;
+const rangeCache = new Map();
+let lastDimContent = null;
+let lastDimValues = null;
+let lastDimFp = null;
+let lastDimRanges = null;
+
+function valuesFingerprint(values) {
+  if (!values || typeof values !== 'object') return '';
+  let out = '';
+  for (const key in values) {
+    if (Object.prototype.hasOwnProperty.call(values, key)) {
+      out += `${key}=${values[key]}\n`;
+    }
+  }
+  return out;
+}
+
 export function computeInactiveRanges(content, values) {
-  const lines = String(content || '').split('\n');
+  const text = String(content || '');
+  const fp = valuesFingerprint(values);
+  if (text === lastDimContent && fp === lastDimFp && lastDimRanges !== null) {
+    return lastDimRanges.slice();
+  }
+  const cached = rangeCache.get(text);
+  if (cached && cached.fp === fp) {
+    lastDimContent = text;
+    lastDimValues = values;
+    lastDimFp = fp;
+    lastDimRanges = cached.ranges;
+    return cached.ranges.slice();
+  }
+  const lines = text.split('\n');
   const entries = logicalLines(lines);
   const ranges = [];
   // 栈帧：{ inactive: 整组处于已置灰的祖先分支, satisfied: 链上已有确定为真
@@ -363,7 +390,18 @@ export function computeInactiveRanges(content, values) {
   }
   // 文件结尾未闭合的组（缺 #endif）：从内向外逐帧收口，外层区间覆盖到底。
   for (const frame of stack.slice().reverse()) closeBranch(frame, lines.length);
-  return ranges;
+  for (let i = 0; i < ranges.length; i += 1) Object.freeze(ranges[i]);
+  Object.freeze(ranges);
+  rangeCache.delete(text);
+  rangeCache.set(text, { fp, ranges });
+  while (rangeCache.size > RANGE_CACHE_LIMIT) {
+    rangeCache.delete(rangeCache.keys().next().value);
+  }
+  lastDimContent = text;
+  lastDimValues = values;
+  lastDimFp = fp;
+  lastDimRanges = ranges;
+  return ranges.slice();
 }
 
 // ---- 数据加载与应用 ----

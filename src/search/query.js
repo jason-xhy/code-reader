@@ -60,6 +60,10 @@ export function parseQuery(value) {
     throw new AppError(`正则标志不支持：${unsupported.join('')}（可用 i/m/s）`, 400, 'INVALID_QUERY');
   }
   const flags = rawFlags.includes('i') ? rawFlags : `${rawFlags}i`;
+  // Reject obvious catastrophic-backtracking (ReDoS) nested quantifier patterns.
+  if (/\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*?{]/.test(source)) {
+    throw new AppError('正则表达式存在回溯风险，请简化量词嵌套', 400, 'INVALID_QUERY');
+  }
   let regex;
   try {
     regex = new RegExp(source, flags);

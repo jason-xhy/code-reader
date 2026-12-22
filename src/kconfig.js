@@ -13,7 +13,7 @@ import { gzip, gunzip } from 'node:zlib';
 import path from 'node:path';
 import { AppError } from './errors.js';
 import { dataPath } from './paths.js';
-import { runGit } from './git.js';
+import { getShortHead, runGit } from './git.js';
 import { parseKconfigTree } from './kconfig/parser.js';
 import { autoconfEntries, evaluateKconfig, formatAutoconfHeader, formatConfigFile, readUserValues } from './kconfig/evaluate.js';
 
@@ -145,19 +145,51 @@ function runMake(root, args, timeoutMs) {
   });
 }
 
+const parseConfigCache = new Map();
+const PARSE_CONFIG_CACHE_LIMIT = 16;
+let lastParseConfigInput = null;
+let lastParseConfigOutput = null;
+
 // .config → { SYMBOL: 取值 }；bool/tristate 未设置记为 'n'，字符串/数字保留原文。
+// 返回冻结对象以零拷贝命中缓存（所有调用方只读）。
 export function parseConfigContent(content) {
-  const values = {};
-  for (const raw of String(content || '').split('\n')) {
-    const line = raw.trim();
-    const notSet = NOT_SET_RE.exec(line);
-    if (notSet) {
-      values[notSet[1]] = 'n';
-      continue;
-    }
-    const set = VALUE_RE.exec(line);
-    if (set) values[set[1]] = set[2];
+  if (content === lastParseConfigInput && lastParseConfigOutput !== null) {
+    return lastParseConfigOutput;
   }
+  const text = String(content || '');
+  if (text === lastParseConfigInput && lastParseConfigOutput !== null) {
+    return lastParseConfigOutput;
+  }
+  const cached = parseConfigCache.get(text);
+  if (cached) {
+    lastParseConfigInput = text;
+    lastParseConfigOutput = cached;
+    return cached;
+  }
+  const values = {};
+  let start = 0;
+  const len = text.length;
+  while (start <= len) {
+    let end = text.indexOf('\n', start);
+    if (end === -1) end = len;
+    const raw = text.slice(start, end).trim();
+    start = end + 1;
+    if (!raw) continue;
+    if (raw.charCodeAt(0) === 35 /* # */) {
+      const notSet = NOT_SET_RE.exec(raw);
+      if (notSet) values[notSet[1]] = 'n';
+    } else if (raw.startsWith('CONFIG_')) {
+      const set = VALUE_RE.exec(raw);
+      if (set) values[set[1]] = set[2];
+    }
+  }
+  Object.freeze(values);
+  parseConfigCache.set(text, values);
+  while (parseConfigCache.size > PARSE_CONFIG_CACHE_LIMIT) {
+    parseConfigCache.delete(parseConfigCache.keys().next().value);
+  }
+  lastParseConfigInput = text;
+  lastParseConfigOutput = values;
   return values;
 }
 
@@ -183,12 +215,13 @@ export async function kconfigStatus(repository) {
   if (!store) return null;
   let head = null;
   try {
-    head = (await runGit(['rev-parse', '--short', 'HEAD'], { cwd: repository.root, timeout: 10_000 })).trim();
+    head = await getShortHead(repository.root);
   } catch {
     // 非常规仓库：跳过 head 校验，仅按 .config 存在性判断。
   }
   const stale = (head && store.head && head !== store.head)
     || !(await exists(path.join(repository.root, '.config')));
+  const valuesCount = store._valuesCount ?? (store._valuesCount = Object.keys(store.values || {}).length);
   const base = {
     arch: store.arch,
     defconfig: store.defconfig,
@@ -196,7 +229,7 @@ export async function kconfigStatus(repository) {
     resolvedAt: store.resolvedAt,
     autoconf: Boolean(store.autoconf),
     warnings: store.warnings || [],
-    valuesCount: Object.keys(store.values || {}).length,
+    valuesCount,
   };
   if (stale) return { ...base, stale: true };
   return { ...base, stale: false, values: store.values || {} };

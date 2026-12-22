@@ -1,6 +1,7 @@
 // one-shot: code-reader 应用源码（本项目固定模块，非 agent 探索脚本）; no-generalize: Git 操作层与 code-reader API 强绑定
 // grill: 成品检索=skill 库无 code-reader Git 操作成品; 输入固定=仓库路径+固定 git 参数; 步骤机械=按 API 组装 git 命令; 判读固定=解析 porcelain/for-each-ref 输出; 失效场景=构造不出（仅本应用）
 import { spawn } from 'node:child_process';
+import { readFileSync, realpathSync, statSync, watch as fsWatch } from 'node:fs';
 import { realpath, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { TextDecoder } from 'node:util';
@@ -18,7 +19,241 @@ const NETWORK_ENV = {
 const BRANCH_FORMAT = '%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)';
 const CODE_READER_STASH_PREFIX = 'code-reader:';
 const FUNCTION_HISTORY_CACHE_LIMIT = 500;
+const READ_SOURCE_CACHE_LIMIT = 256;
+const REPO_CACHE_LIMIT = 32;
+const HISTORY_CACHE_LIMIT = 500;
+const COMMIT_CACHE_LIMIT = 200;
+
 const functionHistoryCache = new Map();
+const readSourceCache = new Map();
+const listFilesCache = new Map();
+const statusCache = new Map();
+const metaCache = new Map();
+const lineHistoryCache = new Map();
+const commitDetailsCache = new Map();
+const shortHeadCache = new Map();
+const gitDirCache = new Map();
+const inFlight = new Map();
+const repoWatchers = new Map();
+const repoVersions = new Map();
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+function lruGet(map, key) {
+  const entry = map.get(key);
+  if (!entry) return undefined;
+  map.delete(key);
+  map.set(key, entry);
+  return entry;
+}
+
+function lruSet(map, key, value, limit) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value);
+}
+
+function dedupe(key, factory) {
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+  const promise = Promise.resolve().then(factory).finally(() => {
+    if (inFlight.get(key) === promise) inFlight.delete(key);
+  });
+  inFlight.set(key, promise);
+  return promise;
+}
+
+function statSig(target) {
+  try {
+    const info = statSync(target, { bigint: true });
+    return `${info.mtimeNs}:${info.size}:${info.ino}`;
+  } catch {
+    return '-';
+  }
+}
+
+function ensureRepoWatcher(root) {
+  if (repoWatchers.has(root)) return;
+  try {
+    // On macOS, recursive fs.watch uses kernel FSEvents (O(1) overhead).
+    // Calling .unref() ensures watchers never keep the Node process alive.
+    const watcher = fsWatch(root, { recursive: process.platform === 'darwin' }, (_event, filename) => {
+      const next = (repoVersions.get(root) || 0) + 1;
+      repoVersions.set(root, next);
+      if (filename) {
+        const rel = String(filename).replace(/\\/g, '/');
+        if (!rel.startsWith('.git/')) {
+          readSourceCache.delete(`${root}\0${rel}`);
+        }
+      }
+      statusCache.delete(root);
+      listFilesCache.delete(root);
+      metaCache.delete(root);
+      shortHeadCache.delete(root);
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+    watcher.on('error', () => {
+      try { watcher.close(); } catch { /* ignore */ }
+      repoWatchers.delete(root);
+    });
+    repoWatchers.set(root, watcher);
+  } catch {
+    repoWatchers.set(root, null);
+  }
+}
+
+function resolveGitDir(root) {
+  const cached = gitDirCache.get(root);
+  const dotGit = path.join(root, '.git');
+  const dotGitSig = statSig(dotGit);
+  if (cached && cached.dotGitSig === dotGitSig) return cached.gitDir;
+  let gitDir = dotGit;
+  try {
+    const info = statSync(dotGit);
+    if (info.isFile()) {
+      const content = readFileSync(dotGit, 'utf8').trim();
+      const match = /^gitdir:\s*(.+)$/m.exec(content);
+      if (match) gitDir = path.resolve(root, match[1].trim());
+    }
+  } catch {
+    return null;
+  }
+  lruSet(gitDirCache, root, { dotGitSig, gitDir }, REPO_CACHE_LIMIT);
+  return gitDir;
+}
+
+const gitSigCache = new Map();
+
+function resolveRefPath(gitDir) {
+  const headPath = path.join(gitDir, 'HEAD');
+  try {
+    const headRaw = readFileSync(headPath, 'utf8').trim();
+    if (headRaw.startsWith('ref: ')) {
+      return path.join(gitDir, headRaw.slice(5).trim());
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function getGitSignature(root) {
+  ensureRepoWatcher(root);
+  const gitDir = resolveGitDir(root);
+  const ver = repoVersions.get(root) || 0;
+  if (!gitDir) return `nogit:${ver}`;
+  const headPath = path.join(gitDir, 'HEAD');
+  const headSig = statSig(headPath);
+  const indexSig = statSig(path.join(gitDir, 'index'));
+  const cached = gitSigCache.get(root);
+  if (cached && cached.gitDir === gitDir && cached.headSig === headSig && cached.indexSig === indexSig && cached.ver === ver) {
+    const refSig = cached.refPath ? statSig(cached.refPath) : '-';
+    if (refSig === cached.refSig) return cached.sig;
+  }
+  const refPath = resolveRefPath(gitDir);
+  const refSig = refPath ? statSig(refPath) : '-';
+  const packedSig = refSig === '-' ? statSig(path.join(gitDir, 'packed-refs')) : '-';
+  const sig = `${headSig}|${refSig}|${indexSig}|${packedSig}|${ver}`;
+  lruSet(gitSigCache, root, { gitDir, headSig, indexSig, refPath, refSig, ver, sig }, REPO_CACHE_LIMIT);
+  return sig;
+}
+
+export function getShortHeadWithSig(root) {
+  const sig = getGitSignature(root);
+  const cached = lruGet(shortHeadCache, root);
+  if (cached && cached.sig === sig) return { head: cached.value, sig };
+  return null;
+}
+
+export function getRepoVersion(root) {
+  return getGitSignature(root);
+}
+
+export function invalidateGitCaches(root) {
+  if (!root) {
+    listFilesCache.clear();
+    statusCache.clear();
+    metaCache.clear();
+    shortHeadCache.clear();
+    readSourceCache.clear();
+    lineHistoryCache.clear();
+    functionHistoryCache.clear();
+    commitDetailsCache.clear();
+    return;
+  }
+  repoVersions.set(root, (repoVersions.get(root) || 0) + 1);
+  gitSigCache.delete(root);
+  listFilesCache.delete(root);
+  statusCache.delete(root);
+  metaCache.delete(root);
+  shortHeadCache.delete(root);
+  for (const key of readSourceCache.keys()) {
+    if (key.startsWith(`${root}\0`)) readSourceCache.delete(key);
+  }
+  for (const key of lineHistoryCache.keys()) {
+    if (key.startsWith(`${root}\0`)) lineHistoryCache.delete(key);
+  }
+  for (const key of functionHistoryCache.keys()) {
+    if (key.startsWith(`${root}\0`)) functionHistoryCache.delete(key);
+  }
+}
+
+function readShortHeadFast(root) {
+  const gitDir = resolveGitDir(root);
+  if (!gitDir) return null;
+  const headPath = path.join(gitDir, 'HEAD');
+  try {
+    const content = readFileSync(headPath, 'utf8').trim();
+    if (/^[0-9a-f]{40}$/i.test(content)) return content.slice(0, 7);
+    if (content.startsWith('ref: ')) {
+      const refName = content.slice(5).trim();
+      const refPath = path.join(gitDir, refName);
+      try {
+        const refHash = readFileSync(refPath, 'utf8').trim();
+        if (/^[0-9a-f]{40}$/i.test(refHash)) return refHash.slice(0, 7);
+      } catch {
+        const packedPath = path.join(gitDir, 'packed-refs');
+        try {
+          const packed = readFileSync(packedPath, 'utf8');
+          for (const line of packed.split('\n')) {
+            if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+            const space = line.indexOf(' ');
+            if (space > 0 && line.slice(space + 1).trim() === refName) {
+              return line.slice(0, 7);
+            }
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function getShortHead(root) {
+  const sig = getGitSignature(root);
+  const cached = lruGet(shortHeadCache, root);
+  if (cached && cached.sig === sig) return cached.value;
+  return dedupe(`head:${root}`, async () => {
+    const fast = readShortHeadFast(root);
+    let value = fast;
+    if (!value) {
+      value = (await runGit(['rev-parse', '--short', 'HEAD'], { cwd: root, timeout: 10_000 })).trim();
+    } else {
+      // Ensure length matches git rev-parse --short for consistency (7 chars on small repos)
+      try {
+        const actual = (await runGit(['rev-parse', '--short', 'HEAD'], { cwd: root, timeout: 10_000 })).trim();
+        if (actual) value = actual;
+      } catch {
+        // fallback to fast value
+      }
+    }
+    lruSet(shortHeadCache, root, { sig: getGitSignature(root), value }, REPO_CACHE_LIMIT);
+    return value;
+  });
+}
 
 function isCodeReaderStash(subject) {
   return String(subject || '').includes(CODE_READER_STASH_PREFIX);
@@ -133,25 +368,43 @@ export async function repositoryRoot(inputPath) {
 }
 
 export async function repositoryMeta(root) {
-  const [head, branch, tags] = await Promise.all([
-    runGit(['rev-parse', '--short', 'HEAD'], { cwd: root }),
-    runGit(['branch', '--show-current'], { cwd: root }),
-    runGit(['tag', '--points-at', 'HEAD', '--sort=-creatordate'], { cwd: root }),
-  ]);
-  const shortHead = head.trim();
-  const currentBranch = branch.trim();
-  return {
-    name: path.basename(root),
-    root,
-    head: shortHead,
-    branch: currentBranch || `detached@${shortHead}`,
-    tags: tags.split('\n').map((tag) => tag.trim()).filter(Boolean),
-  };
+  const sig = getGitSignature(root);
+  const cached = lruGet(metaCache, root);
+  if (cached && cached.sig === sig) {
+    return { ...cached.value, tags: cached.value.tags.slice() };
+  }
+  return dedupe(`meta:${root}`, async () => {
+    const [head, branch, tags] = await Promise.all([
+      runGit(['rev-parse', '--short', 'HEAD'], { cwd: root }),
+      runGit(['branch', '--show-current'], { cwd: root }),
+      runGit(['tag', '--points-at', 'HEAD', '--sort=-creatordate'], { cwd: root }),
+    ]);
+    const shortHead = head.trim();
+    const currentBranch = branch.trim();
+    const value = {
+      name: path.basename(root),
+      root,
+      head: shortHead,
+      branch: currentBranch || `detached@${shortHead}`,
+      tags: tags.split('\n').map((tag) => tag.trim()).filter(Boolean),
+    };
+    const finalSig = getGitSignature(root);
+    lruSet(metaCache, root, { sig: finalSig, value }, REPO_CACHE_LIMIT);
+    lruSet(shortHeadCache, root, { sig: finalSig, value: shortHead }, REPO_CACHE_LIMIT);
+    return { ...value, tags: value.tags.slice() };
+  });
 }
 
 export async function listSourceFiles(root) {
-  const output = await runGit(['ls-files', '-coz', '--exclude-standard'], { cwd: root });
-  return output.split('\0').filter(Boolean);
+  const sig = getGitSignature(root);
+  const cached = lruGet(listFilesCache, root);
+  if (cached && cached.sig === sig) return cached.value.slice();
+  return dedupe(`ls:${root}`, async () => {
+    const output = await runGit(['ls-files', '-coz', '--exclude-standard'], { cwd: root });
+    const value = output.split('\0').filter(Boolean);
+    lruSet(listFilesCache, root, { sig: getGitSignature(root), value }, REPO_CACHE_LIMIT);
+    return value.slice();
+  });
 }
 
 // 读磁盘的实际校验与读取。resolve 与 realpath 两次 assertInside：前者拦住 ../
@@ -175,7 +428,7 @@ async function readSourceFromDisk(root, filePath) {
   if (buffer.includes(0)) throw new AppError('二进制文件不支持源码阅读', 415, 'BINARY_FILE');
   let content;
   try {
-    content = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    content = utf8Decoder.decode(buffer);
   } catch {
     throw new AppError('文件不是有效 UTF-8 文本', 415, 'UNSUPPORTED_ENCODING');
   }
@@ -189,13 +442,39 @@ async function readSourceFromDisk(root, filePath) {
 }
 
 export async function readSource(root, filePath) {
-  root = await realpath(root);
   validateRelativePath(filePath);
-  // 旧实现要求 `git ls-files -co --exclude-standard` 列出该文件，gitignored 的
-  // 生成文件（内核树解析配置后的 include/generated/autoconf.h、.config 等）
-  // 会被判 404，引用列表跳不过去。改为直接读磁盘并做同样的仓库内/普通文件/
-  // ≤2MiB/UTF-8 校验：git 跟踪与 gitignored 文件统一走这条路，磁盘上不存在才 404。
-  return readSourceFromDisk(root, filePath);
+  const cacheKey = `${root}\0${filePath}`;
+  const cached = readSourceCache.get(cacheKey);
+  if (cached) {
+    // Always stat the target file (single ~5us syscall on APFS) so same-millisecond
+    // uncommitted edits invalidate immediately without waiting for async FSEvents.
+    const fileSig = statSig(cached.candidate);
+    if (fileSig !== '-' && fileSig === cached.fileSig) {
+      return { ...cached.value };
+    }
+    readSourceCache.delete(cacheKey);
+  }
+  ensureRepoWatcher(root);
+  return dedupe(`read:${cacheKey}`, async () => {
+    let realRoot;
+    try {
+      realRoot = cached?.realRoot || realpathSync(root);
+    } catch {
+      realRoot = await realpath(root);
+    }
+    const value = await readSourceFromDisk(realRoot, filePath);
+    const candidate = path.resolve(realRoot, filePath);
+    const finalSig = statSig(candidate);
+    if (finalSig !== '-') {
+      lruSet(readSourceCache, cacheKey, {
+        candidate,
+        fileSig: finalSig,
+        realRoot,
+        value,
+      }, READ_SOURCE_CACHE_LIMIT);
+    }
+    return { ...value };
+  });
 }
 
 // 引用预览：目标行前后 N 行 + 所在函数（Caller）范围，供 gr 弹窗的另一窗口显示。
@@ -228,39 +507,62 @@ export async function lineHistory(root, filePath, line) {
   if (!Number.isInteger(line) || line < 1) {
     throw new AppError('行号必须是正整数', 400, 'INVALID_LINE');
   }
-  const source = await readSource(root, filePath);
-  if (line > source.lines) throw new AppError('行号超出文件范围', 400, 'INVALID_LINE');
-  try {
-    await runGit(['ls-files', '--error-unmatch', '--', filePath], { cwd: root });
-  } catch {
-    throw new AppError('未跟踪文件没有提交历史', 400, 'UNTRACKED_FILE');
+  const gitSig = getGitSignature(root);
+  const fileSig = statSig(path.resolve(root, filePath));
+  const cacheKey = `${root}\0${filePath}\0${line}`;
+  const cached = lruGet(lineHistoryCache, cacheKey);
+  if (cached && cached.gitSig === gitSig && cached.fileSig === fileSig && fileSig !== '-') {
+    return cached.value.map((entry) => ({ ...entry }));
   }
-  // git log -L 在 kernel 等大仓上需要分钟级时间（实测 linux-next 单行 >120s），
-  // 改用 blame：只回答“这一行最后一次由哪个提交引入”，内核仓约 2-3 秒返回。
-  const output = await runGit([
-    'blame',
-    '--line-porcelain',
-    '-L', `${line},${line}`,
-    '--', filePath,
-  ], { cwd: root, timeout: 45_000 });
-  const lines = output.split('\n');
-  const header = /^([0-9a-f]{40}) \d+ \d+/.exec(lines[0] || '');
-  if (!header) return [];
-  if (/^0+$/.test(header[1])) {
-    return [{ hash: '0000000', subject: '未提交的工作区修改' }];
-  }
-  const summary = lines.find((entry) => entry.startsWith('summary '));
-  return [{
-    hash: header[1].slice(0, 10),
-    subject: summary ? summary.slice('summary '.length) : '',
-  }];
+  return dedupe(`lineHistory:${cacheKey}`, async () => {
+    const source = await readSource(root, filePath);
+    if (line > source.lines) throw new AppError('行号超出文件范围', 400, 'INVALID_LINE');
+    try {
+      await runGit(['ls-files', '--error-unmatch', '--', filePath], { cwd: root });
+    } catch {
+      throw new AppError('未跟踪文件没有提交历史', 400, 'UNTRACKED_FILE');
+    }
+    // git log -L 在 kernel 等大仓上需要分钟级时间（实测 linux-next 单行 >120s），
+    // 改用 blame：只回答“这一行最后一次由哪个提交引入”，内核仓约 2-3 秒返回。
+    const output = await runGit([
+      'blame',
+      '--line-porcelain',
+      '-L', `${line},${line}`,
+      '--', filePath,
+    ], { cwd: root, timeout: 45_000 });
+    const lines = output.split('\n');
+    const header = /^([0-9a-f]{40}) \d+ \d+/.exec(lines[0] || '');
+    let value;
+    if (!header) value = [];
+    else if (/^0+$/.test(header[1])) value = [{ hash: '0000000', subject: '未提交的工作区修改' }];
+    else {
+      const summary = lines.find((entry) => entry.startsWith('summary '));
+      value = [{
+        hash: header[1].slice(0, 10),
+        subject: summary ? summary.slice('summary '.length) : '',
+      }];
+    }
+    lruSet(lineHistoryCache, cacheKey, {
+      gitSig: getGitSignature(root),
+      fileSig: statSig(path.resolve(root, filePath)),
+      value,
+    }, HISTORY_CACHE_LIMIT);
+    return value.map((entry) => ({ ...entry }));
+  });
 }
 
-// 函数级历史：blame 当前函数行区间，按提交时间取最近 5 条；按 (仓库,文件,区间,HEAD) 缓存。
+// 函数级历史：blame 当前函数行区间，按提交时间取最近 5 条；按 (仓库,文件,行,fileSig,gitSig) 快速缓存。
 export async function functionHistory(root, filePath, line) {
   validateRelativePath(filePath);
   if (!Number.isInteger(line) || line < 1) {
     throw new AppError('行号必须是正整数', 400, 'INVALID_LINE');
+  }
+  const gitSig = getGitSignature(root);
+  const fileSig = statSig(path.resolve(root, filePath));
+  const fastKey = `${root}\0${filePath}\0${line}`;
+  const fastCached = lruGet(functionHistoryCache, fastKey);
+  if (fastCached && fastCached.gitSig === gitSig && fastCached.fileSig === fileSig && fileSig !== '-') {
+    return { ...fastCached.value, cached: true };
   }
   const source = await readSource(root, filePath);
   if (line > source.lines) throw new AppError('行号超出文件范围', 400, 'INVALID_LINE');
@@ -273,9 +575,13 @@ export async function functionHistory(root, filePath, line) {
   } catch {
     head = 'unborn';
   }
-  const key = [root, filePath, lineStart, lineEnd, head].join('\0');
-  const cached = functionHistoryCache.get(key);
-  if (cached) return { ...cached, cached: true };
+  const key = [root, filePath, lineStart, lineEnd, head, fileSig].join('\0');
+  const cached = lruGet(functionHistoryCache, key);
+  if (cached) {
+    const out = { ...cached.value, line, cached: true };
+    lruSet(functionHistoryCache, fastKey, { gitSig, fileSig, value: out }, FUNCTION_HISTORY_CACHE_LIMIT);
+    return out;
+  }
   try {
     await runGit(['ls-files', '--error-unmatch', '--', filePath], { cwd: root });
   } catch {
@@ -333,10 +639,10 @@ export async function functionHistory(root, filePath, line) {
     head,
     commits: commits.slice(0, 5),
   };
-  functionHistoryCache.set(key, result);
-  if (functionHistoryCache.size > FUNCTION_HISTORY_CACHE_LIMIT) {
-    functionHistoryCache.delete(functionHistoryCache.keys().next().value);
-  }
+  const finalGitSig = getGitSignature(root);
+  const finalFileSig = statSig(path.resolve(root, filePath));
+  lruSet(functionHistoryCache, key, { gitSig: finalGitSig, fileSig: finalFileSig, value: result }, FUNCTION_HISTORY_CACHE_LIMIT);
+  lruSet(functionHistoryCache, fastKey, { gitSig: finalGitSig, fileSig: finalFileSig, value: result }, FUNCTION_HISTORY_CACHE_LIMIT);
   return result;
 }
 
@@ -504,6 +810,7 @@ export async function checkoutBranch(root, target) {
 
   try {
     await runGit(args, { cwd: root, timeout: 120_000 });
+    invalidateGitCaches(root);
     return { branch: checkoutTarget, stashes };
   } catch (firstError) {
     let untracked = [];
@@ -517,6 +824,7 @@ export async function checkoutBranch(root, target) {
       try {
         stashes.push(await createStash(root, `${CODE_READER_STASH_PREFIX} 切换分支前自动暂存未跟踪文件（${untracked.length} 个）`, untracked.length, true));
         await runGit(args, { cwd: root, timeout: 120_000 });
+        invalidateGitCaches(root);
         return { branch: checkoutTarget, stashes };
       } catch (retryError) {
         await restoreStashes(root, stashes);
@@ -552,76 +860,95 @@ export async function syncRepository(root) {
     return { action: 'error', ahead, behind, upstream, headChanged: false, message: error.message };
   }
   const headAfter = (await runGit(['rev-parse', 'HEAD'], { cwd: root })).trim();
+  if (headBefore !== headAfter) invalidateGitCaches(root);
   return { action: 'fast-forwarded', ahead, behind, upstream, headChanged: headBefore !== headAfter };
 }
 
 export async function repositoryStatus(root) {
-  try {
-    const output = await runGit(['status', '--porcelain', '-z', '--untracked-files=normal'], {
-      cwd: root,
-      timeout: 15_000,
-      maxOutput: 8 * 1024 * 1024,
-    });
-    const tokens = output.split('\0');
-    const status = {};
-    for (let index = 0; index < tokens.length; index += 1) {
-      const entry = tokens[index];
-      if (entry.length < 4) continue;
-      const code = entry.slice(0, 2);
-      const filePath = entry.slice(3);
-      if (code[0] === 'R' || code[0] === 'C') index += 1;
-      status[filePath] = code.trim() || '?';
-    }
-    return status;
-  } catch {
-    return {};
+  const sig = getGitSignature(root);
+  const cached = lruGet(statusCache, root);
+  if (cached && cached.sig === sig) {
+    return { ...cached.value };
   }
+  return dedupe(`status:${root}`, async () => {
+    try {
+      const output = await runGit(['status', '--porcelain', '-z', '--untracked-files=normal'], {
+        cwd: root,
+        timeout: 15_000,
+        maxOutput: 8 * 1024 * 1024,
+      });
+      const tokens = output.split('\0');
+      const status = {};
+      for (let index = 0; index < tokens.length; index += 1) {
+        const entry = tokens[index];
+        if (entry.length < 4) continue;
+        const code = entry.slice(0, 2);
+        const filePath = entry.slice(3);
+        if (code[0] === 'R' || code[0] === 'C') index += 1;
+        status[filePath] = code.trim() || '?';
+      }
+      lruSet(statusCache, root, { sig: getGitSignature(root), value: status }, REPO_CACHE_LIMIT);
+      return { ...status };
+    } catch {
+      return {};
+    }
+  });
 }
 
 export async function commitDetails(root, hash) {
   if (typeof hash !== 'string' || !/^[0-9a-f]{7,40}$/i.test(hash)) {
     throw new AppError('提交号无效', 400, 'INVALID_COMMIT');
   }
-  const metaOutput = await runGit([
-    'show',
-    '-s',
-    '--format=%H%x00%h%x00%an%x00%ae%x00%aI%x00%B',
-    hash,
-    '--',
-  ], { cwd: root, timeout: 30_000 });
-  const parts = metaOutput.split('\0');
-  if (parts.length < 6) throw new AppError('无法读取提交信息', 400, 'INVALID_COMMIT');
-  const [fullHash, shortHash, author, email, date] = parts;
-  const message = parts.slice(5).join('\0').trim();
-  const numstat = await runGit(['show', '--numstat', '--format=', '--no-renames', hash, '--'], {
-    cwd: root,
-    timeout: 60_000,
-  });
-  const files = numstat.split('\n').filter(Boolean).map((line) => {
-    const [added, deleted, filePath] = line.split('\t');
-    return {
-      path: filePath || '',
-      added: Number(added) || 0,
-      deleted: Number(deleted) || 0,
+  const cacheKey = `${root}\0${hash.toLowerCase()}`;
+  const cached = lruGet(commitDetailsCache, cacheKey);
+  if (cached) return { ...cached.value, files: cached.value.files.map((f) => ({ ...f })) };
+  return dedupe(`commit:${cacheKey}`, async () => {
+    const [metaOutput, numstat, patch] = await Promise.all([
+      runGit([
+        'show',
+        '-s',
+        '--format=%H%x00%h%x00%an%x00%ae%x00%aI%x00%B',
+        hash,
+        '--',
+      ], { cwd: root, timeout: 30_000 }),
+      runGit(['show', '--numstat', '--format=', '--no-renames', hash, '--'], {
+        cwd: root,
+        timeout: 60_000,
+      }),
+      runGit(['show', '--format=', '--no-color', '--patch', hash, '--'], {
+        cwd: root,
+        timeout: 60_000,
+        maxOutput: 8 * 1024 * 1024,
+      }),
+    ]);
+    const parts = metaOutput.split('\0');
+    if (parts.length < 6) throw new AppError('无法读取提交信息', 400, 'INVALID_COMMIT');
+    const [fullHash, shortHash, author, email, date] = parts;
+    const message = parts.slice(5).join('\0').trim();
+    const files = numstat.split('\n').filter(Boolean).map((line) => {
+      const [added, deleted, filePath] = line.split('\t');
+      return {
+        path: filePath || '',
+        added: Number(added) || 0,
+        deleted: Number(deleted) || 0,
+      };
+    }).filter((entry) => entry.path);
+    const limit = 200 * 1024;
+    const value = {
+      hash: fullHash,
+      short: shortHash,
+      author,
+      email,
+      date,
+      message,
+      files,
+      diff: patch.length > limit ? patch.slice(0, limit) : patch,
+      truncated: patch.length > limit,
     };
-  }).filter((entry) => entry.path);
-  const patch = await runGit(['show', '--format=', '--no-color', '--patch', hash, '--'], {
-    cwd: root,
-    timeout: 60_000,
-    maxOutput: 8 * 1024 * 1024,
+    lruSet(commitDetailsCache, cacheKey, { value }, COMMIT_CACHE_LIMIT);
+    lruSet(commitDetailsCache, `${root}\0${fullHash.toLowerCase()}`, { value }, COMMIT_CACHE_LIMIT);
+    return { ...value, files: value.files.map((f) => ({ ...f })) };
   });
-  const limit = 200 * 1024;
-  return {
-    hash: fullHash,
-    short: shortHash,
-    author,
-    email,
-    date,
-    message,
-    files,
-    diff: patch.length > limit ? patch.slice(0, limit) : patch,
-    truncated: patch.length > limit,
-  };
 }
 
 export async function cloneRepository(url, destination) {

@@ -12,7 +12,12 @@ export function createRouter(groups) {
       if (!match) continue;
       pathMatched = true;
       if (route.method !== request.method) continue;
-      const params = match.slice(1).map((value) => decodeURIComponent(value));
+      let params;
+      try {
+        params = match.slice(1).map((value) => decodeURIComponent(value));
+      } catch {
+        throw new AppError('请求路径编码无效', 400, 'INVALID_URL');
+      }
       return route.handler({ request, response, url, params });
     }
     throw pathMatched

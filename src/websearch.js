@@ -1,5 +1,7 @@
 // one-shot: code-reader 应用源码（本项目固定模块，非 agent 探索脚本）; no-generalize: 网络检索与 code-reader 解释链路强绑定
 // grill: 成品检索=skill 库无 code-reader 网络检索成品; 输入固定=问题字符串; 步骤机械=Google 优先/Bing 回退/解析/抓页; 判读固定=结果块与正文文本; 失效场景=构造不出（仅本应用）
+import net from 'node:net';
+
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const SEARCH_TIMEOUT = 15_000;
 const GOOGLE_TIMEOUT = 4_000;
@@ -7,9 +9,15 @@ const PAGE_TIMEOUT = 4_000;
 const MAX_RESULTS = 10;
 const MAX_PAGE_BYTES = 400 * 1024;
 const MAX_PAGE_TEXT = 6000;
+const MAX_REDIRECTS = 5;
 const GOOGLE_BLOCK_MS = 10 * 60 * 1000;
 
 let googleBlockedUntil = 0;
+
+function safeCodePoint(code) {
+  if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return '';
+  return String.fromCodePoint(code);
+}
 
 function decodeEntities(text) {
   return String(text || '')
@@ -19,8 +27,8 @@ function decodeEntities(text) {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)));
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => safeCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, code) => safeCodePoint(Number(code)));
 }
 
 function stripHtml(text) {
@@ -33,14 +41,54 @@ function stripHtml(text) {
     .trim();
 }
 
+function isPrivateIpv4Octets(a, b) {
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function parseCanonicalIpv4(host) {
+  // Reject integer / hex / octal encodings like 2130706433, 0x7f000001, 0177.0.0.1
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return [127, 0, 0, 1];
+  const parts = host.split('.');
+  if (parts.length !== 4) return null;
+  const octets = [];
+  for (const part of parts) {
+    if (!/^(?:0x[0-9a-f]+|\d+)$/i.test(part)) return null;
+    const value = /^0x/i.test(part)
+      ? Number.parseInt(part, 16)
+      : (part.length > 1 && part.startsWith('0') ? Number.parseInt(part, 8) : Number(part));
+    if (!Number.isInteger(value) || value < 0 || value > 255) return null;
+    octets.push(value);
+  }
+  return octets;
+}
+
 function isPrivateHost(hostname) {
-  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!host) return true;
-  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return true;
-  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
-  if (/^0\./.test(host) || host === '0.0.0.0') return true;
-  if (/^(fc|fd)/.test(host) || /^fe80/.test(host)) return true;
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '::' || host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+  // IPv6-mapped IPv4 (::ffff:127.0.0.1 or ::ffff:7f00:1)
+  if (host.startsWith('::ffff:')) {
+    const rest = host.slice('::ffff:'.length);
+    const v4 = parseCanonicalIpv4(rest);
+    if (v4) return isPrivateIpv4Octets(v4[0], v4[1]);
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+    if (hexMatch) {
+      const hi = Number.parseInt(hexMatch[1], 16);
+      return isPrivateIpv4Octets((hi >> 8) & 0xff, hi & 0xff);
+    }
+    return true;
+  }
+  const v4 = parseCanonicalIpv4(host);
+  if (v4) return isPrivateIpv4Octets(v4[0], v4[1]);
+  if (net.isIPv6(host)) {
+    if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(host)) return true;
+  }
   return false;
 }
 
@@ -90,13 +138,29 @@ function decodeBingRedirect(href) {
 }
 
 async function fetchWithTimeout(url, timeout, headers) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  try {
-    return await fetch(url, { headers, signal: controller.signal, redirect: 'follow' });
-  } finally {
-    clearTimeout(timer);
+  let currentUrl = String(url);
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    const parsed = assertPublicUrl(currentUrl);
+    if (!parsed) throw new Error('Blocked non-public URL');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    let response;
+    try {
+      response = await fetch(parsed.toString(), { headers, signal: controller.signal, redirect: 'manual' });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location || hop === MAX_REDIRECTS) return response;
+      const next = new URL(location, parsed);
+      if (!assertPublicUrl(next.toString())) throw new Error('Blocked redirect to non-public URL');
+      currentUrl = next.toString();
+      continue;
+    }
+    return response;
   }
+  throw new Error('Too many redirects');
 }
 
 function isGoogleHost(value) {
@@ -111,17 +175,50 @@ function isGoogleHost(value) {
 export function parseGoogleResults(html) {
   const results = [];
   const seen = new Set();
-  const pattern = /<a[^>]+href="([^"]+)"[^>]*>[\s\S]{0,600}?<h3[^>]*>([\s\S]*?)<\/h3>/gi;
-  for (const match of String(html || '').matchAll(pattern)) {
-    const url = decodeGoogleRedirect(match[1]);
+  const input = String(html || '').slice(0, MAX_PAGE_BYTES * 2);
+  const lower = input.toLowerCase();
+  let pos = 0;
+  while (pos < input.length && results.length < MAX_RESULTS) {
+    const aStart = lower.indexOf('<a', pos);
+    if (aStart === -1) break;
+    const nextChar = lower[aStart + 2];
+    if (nextChar !== ' ' && nextChar !== '\t' && nextChar !== '\n' && nextChar !== '\r' && nextChar !== '>') {
+      pos = aStart + 2;
+      continue;
+    }
+    const tagEnd = input.indexOf('>', aStart + 2);
+    if (tagEnd === -1) break;
+    const openTag = input.slice(aStart, tagEnd + 1);
+    const hrefMatch = /\bhref="([^"]{1,1024})"/i.exec(openTag);
+    if (!hrefMatch) {
+      pos = tagEnd + 1;
+      continue;
+    }
+    const h3SearchEnd = Math.min(input.length, tagEnd + 1 + 600);
+    const h3Start = lower.indexOf('<h3', tagEnd + 1);
+    if (h3Start === -1 || h3Start >= h3SearchEnd) {
+      pos = tagEnd + 1;
+      continue;
+    }
+    const h3OpenEnd = input.indexOf('>', h3Start + 3);
+    if (h3OpenEnd === -1 || h3OpenEnd >= h3SearchEnd + 300) {
+      pos = h3Start + 3;
+      continue;
+    }
+    const h3Close = lower.indexOf('</h3>', h3OpenEnd + 1);
+    if (h3Close === -1 || h3Close - h3OpenEnd > 1200) {
+      pos = h3OpenEnd + 1;
+      continue;
+    }
+    const url = decodeGoogleRedirect(hrefMatch[1]);
+    pos = h3Close + 5;
     if (isGoogleHost(url) || !assertPublicUrl(url) || seen.has(url)) continue;
-    const title = stripHtml(match[2]).slice(0, 200);
+    const title = stripHtml(input.slice(h3OpenEnd + 1, h3Close)).slice(0, 200);
     if (!title) continue;
-    const tail = String(html).slice(match.index || 0, (match.index || 0) + 1800);
-    const snippetMatch = tail.match(/class="[^"]*(?:VwiC3b|IsZvec|KB4CU)[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    const tail = input.slice(aStart, aStart + 1800);
+    const snippetMatch = tail.match(/class="[^"]{0,120}(?:VwiC3b|IsZvec|KB4CU)[^"]{0,120}"[^>]{0,200}>([\s\S]{0,1200}?)<\/div>/i);
     seen.add(url);
     results.push({ title, url, snippet: snippetMatch ? stripHtml(snippetMatch[1]).slice(0, 400) : '', text: '' });
-    if (results.length >= MAX_RESULTS) break;
   }
   return results;
 }

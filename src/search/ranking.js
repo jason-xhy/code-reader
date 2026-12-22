@@ -15,11 +15,11 @@ export function matchLabel(rank) {
   return 'partial';
 }
 
-const KIND_RANK = { function: 0, file: 1 };
+const KIND_RANK = { function: 0, kconfig: 0, file: 1 };
 
 export function compareResults(a, b) {
   return a.rank - b.rank
-    || KIND_RANK[a.kind] - KIND_RANK[b.kind]
+    || (KIND_RANK[a.kind] ?? 2) - (KIND_RANK[b.kind] ?? 2)
     || a.name.length - b.name.length
     || a.path.length - b.path.length
     || a.path.localeCompare(b.path)

@@ -1,5 +1,6 @@
 // one-shot: code-reader 应用源码（本项目固定模块，非 agent 探索脚本）; no-generalize: nvim PTY 通道与应用仓库会话强绑定
 // grill: 成品检索=skill 库无 nvim PTY 通道成品; 输入固定=HTTP upgrade + WS JSON 消息; 步骤机械=校验仓库/路径→spawn PTY→双向转发; 判读固定=进程退出码与 WS 消息; 失效场景=构造不出（仅本应用）
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pty from 'node-pty';
@@ -12,11 +13,26 @@ const DEFAULT_COLS = 120;
 const DEFAULT_ROWS = 32;
 const VIM_COMMAND_KEYS_SCRIPT = fileURLToPath(new URL('./vim-command-keys.vim', import.meta.url));
 
-function resolveRepositoryFile(root, file) {
+async function resolveRepositoryFile(root, file) {
   if (typeof file !== 'string' || !file || file.includes('\0') || path.isAbsolute(file)) return null;
-  const absolute = path.resolve(root, file);
-  if (!absolute.startsWith(`${root}${path.sep}`)) return null;
-  return absolute;
+  let realRoot;
+  try {
+    realRoot = await realpath(root);
+  } catch {
+    return null;
+  }
+  const absolute = path.resolve(realRoot, file);
+  const rel = path.relative(realRoot, absolute);
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  let resolved;
+  try {
+    resolved = await realpath(absolute);
+  } catch {
+    return null;
+  }
+  const realRel = path.relative(realRoot, resolved);
+  if (!realRel || realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) return null;
+  return resolved;
 }
 
 // 浏览器端的 nvim 面板：每个 WebSocket 对应一个本地 nvim PTY，cwd 为仓库根，
@@ -82,7 +98,7 @@ export function attachNvim(server, { port }) {
       return;
     }
     const file = url.searchParams.get('file') || '';
-    const absolute = file ? resolveRepositoryFile(repository.root, file) : null;
+    const absolute = file ? await resolveRepositoryFile(repository.root, file) : null;
     if (file && !absolute) {
       ws.close(1008, '文件路径无效');
       return;
@@ -90,7 +106,7 @@ export function attachNvim(server, { port }) {
     const line = Math.max(1, Number.parseInt(url.searchParams.get('line') || '1', 10) || 1);
     const vimCommandKeys = process.platform === 'darwin' && active.program === 'vim';
     const args = vimCommandKeys ? ['-S', VIM_COMMAND_KEYS_SCRIPT] : [];
-    if (absolute) args.push(`+${line}`, absolute);
+    if (absolute) args.push(`+${line}`, '--', absolute);
 
     let term;
     try {

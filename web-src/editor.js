@@ -27,6 +27,7 @@ import {
   syntaxHighlighting,
 } from '@codemirror/language';
 import { getCM, Vim, vim } from '@replit/codemirror-vim';
+import { createVimUndoGrouping } from './vim-undo.js';
 import { tags } from '@lezer/highlight';
 import { THEMES, themeById, themeExtensionFor, profileTheme, C_TOKEN_TAGS } from './themes.js';
 export { THEMES } from './themes.js';
@@ -364,7 +365,7 @@ function whitespaceExtension(options) {
   return [plugin];
 }
 
-export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoReferences, onJumpBack, onJumpForward, onFocusTree, onOpenFile, onExComplete, onHelp, onWorkspaceSearch, onKeymap, onReadingTrail, theme = 'one-dark', profile = null }) {
+export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoReferences, onJumpBack, onJumpForward, onFocusTree, onOpenFile, onExComplete, onHelp, onWorkspaceSearch, onKeymap, onReadingTrail, onColorScheme, theme = 'one-dark', profile = null }) {
   const host = document.getElementById('editor-host');
   const mount = document.getElementById('editor');
   const quickpick = document.getElementById('quickpick');
@@ -375,6 +376,11 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   const displayCompartment = new Compartment();
   let currentTheme = theme === 'local' ? 'local' : themeById(theme).id;
   let currentProfile = profile?.available ? profile : null;
+  let globalNumber;
+  let windowNumber;
+
+  const profileNumber = () => currentProfile?.options?.number !== false;
+  const showLineNumbers = () => windowNumber ?? profileNumber();
 
   function paletteFor(id) {
     if (id === 'local') return currentProfile ? profileTheme(currentProfile) : themeById(THEMES[0].id);
@@ -387,7 +393,9 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
 
   function displayExtensions() {
     if (!currentProfile) {
-      return [lineNumbers(), highlightActiveLineGutter(), highlightActiveLine()];
+      return showLineNumbers()
+        ? [lineNumbers(), highlightActiveLineGutter(), highlightActiveLine()]
+        : [highlightActiveLine()];
     }
     const options = currentProfile.options || {};
     const tabstop = Number.isInteger(options.tabstop) ? Math.min(Math.max(options.tabstop, 1), 16) : 4;
@@ -397,7 +405,7 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
       indentUnit.of(options.expandtab ? ' '.repeat(shiftwidth) : '\t'),
       EditorView.theme({ '.cm-content': { tabSize: String(tabstop) } }),
     ];
-    if (options.number !== false) {
+    if (showLineNumbers()) {
       extensions.push(lineNumbers());
       if (options.cursorline) extensions.push(highlightActiveLineGutter());
     }
@@ -425,6 +433,17 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   };
   let cursorTimer = null;
   let view = null;
+  const vimMessageHistory = [];
+  let openVimNotification;
+  Vim.defineOption('number', undefined, 'boolean', ['nu'], (value, cm) => {
+    if (value === undefined) return cm ? showLineNumbers() : globalNumber ?? profileNumber();
+    if (!cm) {
+      globalNumber = value;
+      return;
+    }
+    windowNumber = value;
+    view.dispatch({ effects: displayCompartment.reconfigure(displayExtensions()) });
+  });
   // gg 连击窗口（引用列表）：700ms 内按两次 g 跳到第一项。
   let quickpickGPressedAt = 0;
 
@@ -516,11 +535,42 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
   Vim.defineEx('trail', 'trail', afterExPrompt(() => {
     if (typeof onReadingTrail === 'function') onReadingTrail();
   }));
+  Vim.defineEx('colorscheme', 'colo', (cm, { args = [] }) => {
+    if (args.length === 1 && onColorScheme?.(args[0])) return;
+    const message = args.length === 0
+      ? currentTheme
+      : args.length === 1 ? `找不到配色主题：${args[0]}` : '用法：:colorscheme [主题 ID]';
+    cm.openNotification(document.createTextNode(message), { bottom: true });
+  });
+  Vim.defineEx('messages', 'mes', (cm, { argString }) => {
+    const argument = argString?.trim();
+    if (argument === 'clear') {
+      vimMessageHistory.length = 0;
+      return;
+    }
+    if (argument) {
+      cm.openNotification(document.createTextNode('用法：:messages [clear]'), { bottom: true });
+      return;
+    }
+    const panel = document.createElement('pre');
+    panel.className = 'cm-vim-messages';
+    panel.textContent = vimMessageHistory.join('\n') || '没有 Vim 消息';
+    panel.style.maxHeight = '35vh';
+    panel.style.overflow = 'auto';
+    cm.state.closeVimNotification?.();
+    const dismiss = openVimNotification(panel, { bottom: true, duration: 0 });
+    cm.state.closeVimNotification = dismiss;
+    panel.addEventListener('click', () => {
+      if (cm.state.closeVimNotification === dismiss) cm.state.closeVimNotification = null;
+    }, { once: true });
+  });
 
   const EX_COMMAND_NAMES = [
     'ask', 'colorscheme', 'e', 'edit', 'gd', 'gr', 'grep', 'help', 'keymap', 'keys', 'map',
-    'nmap', 'norm', 'q', 'qa', 'search', 'set', 'sort', 'trail', 'tree', 'vi', 'vmap',
-    'vsplit', 'w', 'wq',
+    'imap', 'imapclear', 'inoremap', 'iunmap', 'mapclear', 'messages', 'nmap', 'nmapclear',
+    'nnoremap', 'noremap', 'norm', 'nunmap', 'omap', 'omapclear', 'onoremap', 'ounmap',
+    'q', 'qa', 'search', 'set', 'sort', 'trail', 'tree', 'unmap', 'vi', 'vmap',
+    'vmapclear', 'vnoremap', 'vsplit', 'vunmap', 'w', 'wq', 'xmap', 'xmapclear', 'xnoremap', 'xunmap',
   ];
   const FILE_EX_COMMANDS = new Set(['e', 'edit', 'vi', 'vsplit']);
   function exCompletions(value) {
@@ -603,7 +653,11 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
       key,
       run: () => {
         if (vimTypingMode(view)) return false;
-        return Boolean(Vim.handleKey(getCM(view), vimKey, 'normal'));
+        const cm = getCM(view);
+        if (vimKey === '<CR>' && cm?.state.closeVimNotification) {
+          return Boolean(Vim.multiSelectHandleKey(cm, vimKey, 'normal'));
+        }
+        return Boolean(Vim.handleKey(cm, vimKey, 'normal'));
       },
     })),
     ...['o', 't', 'd'].map((key) => ({
@@ -617,7 +671,10 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
       key: 'Escape',
       run: () => {
         const cm = getCM(view);
-        if (!cm?.state.vim?.visualBlock) return false;
+        const vimState = cm?.state.vim;
+        // After changing a block, Vim clears visualBlock but keeps the insert cursors.
+        const multiInsert = vimState?.insertMode && view.state.selection.ranges.length > 1;
+        if (!vimState?.visualBlock && !multiInsert) return false;
         return Boolean(Vim.handleKey(cm, '<Esc>', 'normal'));
       },
     },
@@ -659,10 +716,23 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
     vimModeElement.textContent = label;
   }
 
+  const vimUndoGrouping = createVimUndoGrouping();
+
   function attachVimEvents() {
     const cm = view ? getCM(view) : null;
     if (!cm || cm.__readerVimBound) return;
     cm.__readerVimBound = true;
+    vimUndoGrouping.attach(cm);
+    const notify = cm.openNotification.bind(cm);
+    openVimNotification = notify;
+    cm.openNotification = (template, options) => {
+      const message = (template.querySelector?.('.cm-vim-message') ?? template).textContent?.trim();
+      if (message) {
+        vimMessageHistory.push(message);
+        if (vimMessageHistory.length > 100) vimMessageHistory.shift();
+      }
+      return notify(template, options);
+    };
     for (const event of ['vim-mode-change', 'vim-command-done', 'vim-keypress']) {
       if (typeof cm.on === 'function') cm.on(event, () => setTimeout(updateVimMode, 0));
     }
@@ -773,6 +843,7 @@ export function createEditor({ onCursorLine, onAsk, onGotoDefinition, onGotoRefe
     return [
       highlightSpecialChars(),
       history(),
+      vimUndoGrouping.extension,
       drawSelection(),
       dropCursor(),
       EditorState.allowMultipleSelections.of(true),

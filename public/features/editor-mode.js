@@ -6,14 +6,7 @@ import { THEME_KEY } from '../core/config.js';
 import { applyEditorFont, applyShellTheme, populateThemes } from '../core/layout.js';
 
 export function initEditorModeFeature() {
-  elements.themeSelect.addEventListener('change', () => {
-    const id = elements.themeSelect.value;
-    const palette = editor.setTheme(id);
-    state.theme = id;
-    state.themeExplicit = true;
-    localStorage.setItem(THEME_KEY, id);
-    applyShellTheme(palette);
-  });
+  elements.themeSelect.addEventListener('change', () => setEditorTheme(elements.themeSelect.value));
   elements.tabEditor.addEventListener('click', () => setEditorMode('editor'));
   elements.tabNvim.addEventListener('click', () => setEditorMode('nvim'));
   elements.nvimClose.addEventListener('click', closeNvim);
@@ -62,6 +55,17 @@ export function initEditorModeFeature() {
       elements.editorEnvProgress.textContent = '';
     }
   });
+}
+
+export function setEditorTheme(id) {
+  if (!Array.from(elements.themeSelect.options).some((option) => option.value === id)) return false;
+  const palette = editor.setTheme(id);
+  state.theme = id;
+  state.themeExplicit = true;
+  elements.themeSelect.value = id;
+  localStorage.setItem(THEME_KEY, id);
+  applyShellTheme(palette);
+  return true;
 }
 
 // 顶栏「设置」菜单与侧栏按钮共用同一条打开路径。

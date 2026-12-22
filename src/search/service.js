@@ -2,8 +2,8 @@
 // 主路径：内存符号索引（src/search/index.js），毫秒级响应并支持 /正则/。
 // 索引构建期间 / 构建失败时回退到实时 git grep，保证功能不中断。
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
-import { listSourceFiles, runGit } from '../git.js';
+import { readFile, realpath } from 'node:fs/promises';
+import { getGitSignature, getShortHead, getShortHeadWithSig, listSourceFiles, runGit } from '../git.js';
 import { searchConfig } from './config.js';
 import { globRank, parseQuery, regexRank } from './query.js';
 import { definitionInfo, kconfigSymbolInfo } from './definitions.js';
@@ -182,9 +182,10 @@ const changeCache = new Map();
 const CHANGE_CACHE_TTL_MS = 30_000;
 
 async function worktreeChanges(root, head) {
+  const sig = getGitSignature(root);
   const key = `${root}\0${head}`;
   const hit = changeCache.get(key);
-  if (hit && Date.now() - hit.at < CHANGE_CACHE_TTL_MS) return hit.data;
+  if (hit && hit.sig === sig && Date.now() - hit.at < CHANGE_CACHE_TTL_MS) return hit.data;
   const [modified, untracked, deleted] = await Promise.all([
     runGit(['diff', '--name-only', '-z', '--diff-filter=ACMRT', 'HEAD'], { cwd: root, timeout: 15_000 }).catch(() => ''),
     runGit(['ls-files', '-o', '--exclude-standard', '-z'], { cwd: root, timeout: 15_000 }).catch(() => ''),
@@ -199,7 +200,7 @@ async function worktreeChanges(root, head) {
     untracked: new Set(untrackedFiles),
     deleted: new Set(split(deleted)),
   };
-  changeCache.set(key, { at: Date.now(), data });
+  changeCache.set(key, { at: Date.now(), sig: getGitSignature(root), data });
   while (changeCache.size > 8) changeCache.delete(changeCache.keys().next().value);
   return data;
 }
@@ -215,12 +216,27 @@ async function searchChangedFiles(root, parsed, changes) {
   const candidates = changes.changed.filter(isSourceFile).slice(0, searchConfig.maxUntrackedFiles);
   const results = [];
   let skipped = changes.changed.filter(isSourceFile).length > candidates.length;
+  let realRoot;
+  try {
+    realRoot = await realpath(root);
+  } catch {
+    return { results, truncated: skipped };
+  }
   for (const filePath of candidates) {
-    const absolute = path.resolve(root, filePath);
-    if (absolute !== root && !absolute.startsWith(`${root}${path.sep}`)) continue;
+    const absolute = path.resolve(realRoot, filePath);
+    const rel = path.relative(realRoot, absolute);
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+    let resolved;
+    try {
+      resolved = await realpath(absolute);
+    } catch {
+      continue;
+    }
+    const realRel = path.relative(realRoot, resolved);
+    if (!realRel || realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) continue;
     let content;
     try {
-      content = await readFile(absolute, 'utf8');
+      content = await readFile(resolved, 'utf8');
     } catch {
       continue;
     }
@@ -277,9 +293,11 @@ function mergeFiles(indexFiles, changes) {
 
 export async function searchWorkspace(repository, rawQuery) {
   const parsed = parseQuery(rawQuery);
-  // HEAD 是搜索结果的版本锚点：换分支/新提交后缓存自动失效。
-  const head = (await runGit(['rev-parse', '--short', 'HEAD'], { cwd: repository.root })).trim();
-  const key = `${repository.root}\0${head}\0${parsed.query}`;
+  // HEAD + working-tree signature anchor: commits/branch switches/file edits invalidate automatically.
+  const fast = getShortHeadWithSig(repository.root);
+  const sig = fast ? fast.sig : getGitSignature(repository.root);
+  const head = fast ? fast.head : await getShortHead(repository.root);
+  const key = `${repository.root}\0${head}\0${sig}\0${parsed.query}`;
   const cached = cacheGet(key);
   if (cached && cached.index?.status === 'ready') {
     return { ...cached, index: searchIndexStatus(repository) };

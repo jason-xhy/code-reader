@@ -2,17 +2,29 @@ import { createXhciMissedServiceScene } from '../animation/xhci-missed-service.j
 import { searchDocumentation } from '../docs.js';
 // 能力：源码读取、上下文、行/函数历史、提交详情与 LLM 解释。
 import { AppError } from '../errors.js';
-import { readJson, sendJson } from '../http/json.js';
+import { statSync } from 'node:fs';
+import path from 'node:path';
+import { getCachedJsonEntry, readJson, sendCachedJsonEntry, sendJson } from '../http/json.js';
 import { getRepository, repositoryPayload } from '../repositories.js';
 import {
   commitDetails,
   functionEvolution,
   functionHistory,
+  getGitSignature,
   lineHistory,
   readSource,
   runGit,
   sourceContext,
 } from '../git.js';
+
+function fileStatSig(root, filePath) {
+  try {
+    const info = statSync(path.resolve(root, filePath), { bigint: true });
+    return `${info.mtimeNs}:${info.size}:${info.ino}`;
+  } catch {
+    return '-';
+  }
+}
 import { lspPrewarm } from '../lsp.js';
 import { explainSource } from '../llm.js';
 import { detectSegment, recordFaq } from '../faq.js';
@@ -46,28 +58,33 @@ export const sourceRoutes = [
   {
     method: 'GET',
     pattern: repositoryPattern('tree'),
-    async handler({ response, params }) {
-      const data = await repositoryPayload(repository(params));
-      sendJson(response, 200, { files: data.files });
+    async handler({ request, response, params }) {
+      const current = repository(params);
+      const data = await repositoryPayload(current);
+      const entry = getCachedJsonEntry(`tree:${current.id}`, getGitSignature(current.root), () => ({ files: data.files }));
+      sendCachedJsonEntry(request, response, 200, entry);
     },
   },
   {
     method: 'GET',
     pattern: repositoryPattern('meta'),
-    async handler({ response, params }) {
-      const data = await repositoryPayload(repository(params));
-      sendJson(response, 200, { repository: data.repository });
+    async handler({ request, response, params }) {
+      const current = repository(params);
+      const data = await repositoryPayload(current);
+      const entry = getCachedJsonEntry(`meta:${current.id}`, getGitSignature(current.root), () => ({ repository: data.repository }));
+      sendCachedJsonEntry(request, response, 200, entry);
     },
   },
   {
     method: 'GET',
     pattern: repositoryPattern('file'),
-    async handler({ response, url, params }) {
+    async handler({ request, response, url, params }) {
       const current = repository(params);
       const filePath = url.searchParams.get('path') || '';
       const data = await readSource(current.root, filePath);
       lspPrewarm(current, { path: filePath, content: data.content });
-      sendJson(response, 200, data);
+      const entry = getCachedJsonEntry(`file:${current.id}:${filePath}`, fileStatSig(current.root, filePath), () => data);
+      sendCachedJsonEntry(request, response, 200, entry);
     },
   },
   {

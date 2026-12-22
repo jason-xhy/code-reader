@@ -194,9 +194,65 @@ async function scanWithGit(root, builder) {
   for (const line of output.split('\n')) builder.addLine(line);
 }
 
+function buildAuxiliaryStructures(index) {
+  const pathKinds = index.symbolPaths.map((filePath) => (isKconfigPath(filePath) ? 'kconfig' : 'function'));
+  const fileLowers = index.files.map((filePath) => filePath.toLowerCase());
+  // Build trigram inverted index over unique symbol names (names[]) for fast fuzzy lookup
+  const nameTrigrams = new Map();
+  const nameToSymbols = new Array(index.names.length);
+  for (let i = 0; i < index.names.length; i += 1) {
+    nameToSymbols[i] = [];
+    const lower = index.nameLowers[i] || index.names[i].toLowerCase();
+    index.nameLowers[i] = lower;
+    if (lower.length >= 3) {
+      const seenTri = new Set();
+      for (let j = 0; j <= lower.length - 3; j += 1) {
+        const tri = lower.slice(j, j + 3);
+        if (seenTri.has(tri)) continue;
+        seenTri.add(tri);
+        let list = nameTrigrams.get(tri);
+        if (!list) {
+          list = [];
+          nameTrigrams.set(tri, list);
+        }
+        list.push(i);
+      }
+    }
+  }
+  for (let cursor = 0; cursor < index.symbolName.length; cursor += 1) {
+    const nameId = index.symbolName[cursor];
+    nameToSymbols[nameId]?.push(cursor);
+  }
+  // Build trigram index over file paths
+  const fileTrigrams = new Map();
+  for (let i = 0; i < fileLowers.length; i += 1) {
+    const lower = fileLowers[i];
+    if (lower.length >= 3) {
+      const seenTri = new Set();
+      for (let j = 0; j <= lower.length - 3; j += 1) {
+        const tri = lower.slice(j, j + 3);
+        if (seenTri.has(tri)) continue;
+        seenTri.add(tri);
+        let list = fileTrigrams.get(tri);
+        if (!list) {
+          list = [];
+          fileTrigrams.set(tri, list);
+        }
+        list.push(i);
+      }
+    }
+  }
+  index.pathKinds = pathKinds;
+  index.fileLowers = fileLowers;
+  index.nameTrigrams = nameTrigrams;
+  index.nameToSymbols = nameToSymbols;
+  index.fileTrigrams = fileTrigrams;
+  return index;
+}
+
 function hydrate(raw, repository, head) {
   if (raw?.version !== INDEX_VERSION || raw.head !== head || raw.root !== repository.root) return null;
-  return {
+  return buildAuxiliaryStructures({
     version: INDEX_VERSION,
     head,
     root: repository.root,
@@ -210,7 +266,7 @@ function hydrate(raw, repository, head) {
     symbolFile: Uint32Array.from(raw.symbolFile || []),
     symbolLine: Uint32Array.from(raw.symbolLine || []),
     symbolChar: Uint32Array.from(raw.symbolChar || []),
-  };
+  });
 }
 
 function serialize(index) {
@@ -270,14 +326,14 @@ async function buildIndex(repository, head) {
   // 与跳转都完整。symbolPaths 与 symbolFile 下标绑定，不能被文件列表覆盖。
   const known = new Set(files);
   const extra = built.symbolPaths.filter((file) => !known.has(file));
-  return {
+  return buildAuxiliaryStructures({
     ...built,
     head,
     root: repository.root,
     builtAt: Date.now(),
     source,
     files: extra.length ? [...files, ...extra] : files,
-  };
+  });
 }
 
 // 启动（或复用）索引构建。head 由调用方传入，避免每个请求重复 rev-parse。
@@ -388,6 +444,29 @@ function symbolMatches(name, lower, parsed) {
   return fuzzyRank(name, lower, parsed);
 }
 
+function intersectTrigrams(triMap, lower) {
+  if (!triMap || lower.length < 3) return null;
+  const lists = [];
+  for (let i = 0; i <= lower.length - 3; i += 1) {
+    const tri = lower.slice(i, i + 3);
+    const list = triMap.get(tri);
+    if (!list || list.length === 0) return [];
+    lists.push(list);
+  }
+  lists.sort((a, b) => a.length - b.length);
+  let result = lists[0];
+  for (let i = 1; i < lists.length; i += 1) {
+    const set = new Set(lists[i]);
+    const next = [];
+    for (let j = 0; j < result.length; j += 1) {
+      if (set.has(result[j])) next.push(result[j]);
+    }
+    result = next;
+    if (result.length === 0) return result;
+  }
+  return result;
+}
+
 // 在内存索引上执行查询。返回结构与 searchWorkspace 的历史契约一致。
 export function queryIndex(index, parsed, limits = {}) {
   const maxSymbols = limits.maxSymbols ?? MAX_SYMBOL_HITS;
@@ -396,49 +475,100 @@ export function queryIndex(index, parsed, limits = {}) {
   const files = [];
   let functionCount = 0;
   let fileCount = 0;
+  const pathKinds = index.pathKinds || index.symbolPaths.map((filePath) => (isKconfigPath(filePath) ? 'kconfig' : 'function'));
 
   if (parsed.mode === 'regex'
     ? parsed.text.length >= searchConfig.minFunctionQueryLength
     : canSearchFunctions(parsed.text)) {
-    const total = index.symbolFile.length;
-    // Kconfig 符号与函数共用一套排序，仅 kind 不同；按路径一次性派生避免逐行正则。
-    const pathKinds = index.symbolPaths.map((filePath) => (isKconfigPath(filePath) ? 'kconfig' : 'function'));
-    for (let cursor = 0; cursor < total; cursor += 1) {
-      const nameId = index.symbolName[cursor];
-      const name = index.names[nameId];
-      const lower = index.nameLowers[nameId] || name.toLowerCase();
-      const rank = symbolMatches(name, lower, parsed);
+    const candidates = parsed.mode === 'fuzzy'
+      ? intersectTrigrams(index.nameTrigrams, parsed.lower)
+      : null;
+    if (candidates !== null && index.nameToSymbols) {
+      for (let i = 0; i < candidates.length; i += 1) {
+        const nameId = candidates[i];
+        const name = index.names[nameId];
+        const lower = index.nameLowers[nameId] || name.toLowerCase();
+        const rank = symbolMatches(name, lower, parsed);
+        if (rank === null) continue;
+        const occurrences = index.nameToSymbols[nameId];
+        const label = matchLabel(rank);
+        for (let j = 0; j < occurrences.length; j += 1) {
+          const cursor = occurrences[j];
+          functionCount += 1;
+          if (functions.length >= maxSymbols) continue;
+          const fileCursor = index.symbolFile[cursor];
+          functions.push({
+            kind: pathKinds[fileCursor] || 'function',
+            name,
+            path: index.symbolPaths[fileCursor],
+            line: index.symbolLine[cursor],
+            character: index.symbolChar[cursor],
+            rank,
+            match: label,
+          });
+        }
+      }
+    } else {
+      const total = index.symbolFile.length;
+      for (let cursor = 0; cursor < total; cursor += 1) {
+        const nameId = index.symbolName[cursor];
+        const name = index.names[nameId];
+        const lower = index.nameLowers[nameId] || name.toLowerCase();
+        const rank = symbolMatches(name, lower, parsed);
+        if (rank === null) continue;
+        functionCount += 1;
+        if (functions.length >= maxSymbols) continue;
+        const fileCursor = index.symbolFile[cursor];
+        const filePath = index.symbolPaths[fileCursor];
+        functions.push({
+          kind: pathKinds[fileCursor] || 'function',
+          name,
+          path: filePath,
+          line: index.symbolLine[cursor],
+          character: index.symbolChar[cursor],
+          rank,
+          match: matchLabel(rank),
+        });
+      }
+    }
+  }
+
+  const fileCandidates = parsed.mode === 'fuzzy'
+    ? intersectTrigrams(index.fileTrigrams, parsed.lower)
+    : null;
+  if (fileCandidates !== null) {
+    for (let i = 0; i < fileCandidates.length; i += 1) {
+      const filePath = index.files[fileCandidates[i]];
+      const rank = fileMatches(filePath, parsed);
       if (rank === null) continue;
-      functionCount += 1;
-      if (functions.length >= maxSymbols) continue;
-      const fileCursor = index.symbolFile[cursor];
-      const filePath = index.symbolPaths[fileCursor];
-      functions.push({
-        kind: pathKinds[fileCursor] || 'function',
-        name,
+      fileCount += 1;
+      if (files.length >= maxFiles) continue;
+      files.push({
+        kind: 'file',
+        name: path.posix.basename(filePath) || filePath,
         path: filePath,
-        line: index.symbolLine[cursor],
-        character: index.symbolChar[cursor],
+        line: 1,
+        character: 0,
         rank,
         match: matchLabel(rank),
       });
     }
-  }
-
-  for (const filePath of index.files) {
-    const rank = fileMatches(filePath, parsed);
-    if (rank === null) continue;
-    fileCount += 1;
-    if (files.length >= maxFiles) continue;
-    files.push({
-      kind: 'file',
-      name: path.posix.basename(filePath) || filePath,
-      path: filePath,
-      line: 1,
-      character: 0,
-      rank,
-      match: matchLabel(rank),
-    });
+  } else {
+    for (const filePath of index.files) {
+      const rank = fileMatches(filePath, parsed);
+      if (rank === null) continue;
+      fileCount += 1;
+      if (files.length >= maxFiles) continue;
+      files.push({
+        kind: 'file',
+        name: path.posix.basename(filePath) || filePath,
+        path: filePath,
+        line: 1,
+        character: 0,
+        rank,
+        match: matchLabel(rank),
+      });
+    }
   }
 
   return {

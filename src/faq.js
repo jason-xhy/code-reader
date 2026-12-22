@@ -1,6 +1,7 @@
 // one-shot: code-reader 应用源码（本项目固定模块，非 agent 探索脚本）; no-generalize: FAQ 代码段识别与存储与 code-reader 强绑定
 // grill: 成品检索=skill 库无 code-reader FAQ 成品; 输入固定=源码文本+行号/解释结果; 步骤机械=括号或缩进分段+JSON 读写; 判读固定=块范围包含关系; 失效场景=构造不出（仅本应用）
 import { createHash, randomBytes } from 'node:crypto';
+import { statSync, watch as fsWatch } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from './errors.js';
@@ -9,6 +10,58 @@ import { dataPath } from './paths.js';
 const faqRoot = dataPath('faq');
 const MAX_ENTRIES = 1000;
 const CONTROL_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'else', 'do']);
+const faqCache = new Map();
+const segmentCache = new Map();
+const SEGMENT_CACHE_LIMIT = 128;
+let faqWatcher = null;
+
+function ensureFaqWatcher() {
+  if (faqWatcher !== null) return Boolean(faqWatcher);
+  try {
+    const watcher = fsWatch(faqRoot, { recursive: false }, (_event, filename) => {
+      if (!filename) {
+        faqCache.clear();
+        return;
+      }
+      if (String(filename).endsWith('.json')) {
+        faqCache.delete(String(filename).slice(0, -5));
+      }
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+    watcher.on('error', () => {
+      try { watcher.close(); } catch { /* ignore */ }
+      faqWatcher = null;
+    });
+    faqWatcher = watcher;
+    return true;
+  } catch {
+    faqWatcher = false;
+    return false;
+  }
+}
+
+function statSig(target) {
+  try {
+    const info = statSync(target, { bigint: true });
+    return `${info.mtimeNs}:${info.size}:${info.ino}`;
+  } catch {
+    return '-';
+  }
+}
+
+function buildByFileMap(entries) {
+  const byFile = new Map();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    let list = byFile.get(entry.file);
+    if (!list) {
+      list = [];
+      byFile.set(entry.file, list);
+    }
+    list.push(entry);
+  }
+  return byFile;
+}
 
 function storePath(repositoryId) {
   if (typeof repositoryId !== 'string' || !/^[a-z0-9-]+$/i.test(repositoryId)) {
@@ -17,13 +70,28 @@ function storePath(repositoryId) {
   return path.join(faqRoot, `${repositoryId}.json`);
 }
 
-async function loadEntries(repositoryId) {
-  try {
-    const parsed = JSON.parse(await readFile(storePath(repositoryId), 'utf8'));
-    return Array.isArray(parsed?.entries) ? parsed.entries : [];
-  } catch {
-    return [];
+async function loadFaqStore(repositoryId) {
+  // Always stat the FAQ JSON store (~5us) so same-tick external writes invalidate immediately.
+  const target = storePath(repositoryId);
+  const sig = statSig(target);
+  const cached = faqCache.get(repositoryId);
+  if (cached && cached.sig === sig) return cached;
+  let entries = [];
+  if (sig !== '-') {
+    try {
+      const parsed = JSON.parse(await readFile(target, 'utf8'));
+      entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+    } catch {
+      entries = [];
+    }
   }
+  const store = { sig, entries, byFile: buildByFileMap(entries) };
+  faqCache.set(repositoryId, store);
+  return store;
+}
+
+async function loadEntries(repositoryId) {
+  return (await loadFaqStore(repositoryId)).entries;
 }
 
 async function saveEntries(repositoryId, entries) {
@@ -32,6 +100,7 @@ async function saveEntries(repositoryId, entries) {
   const temporary = `${target}.tmp-${process.pid}`;
   await writeFile(temporary, `${JSON.stringify({ entries }, null, 2)}\n`, { mode: 0o600 });
   await rename(temporary, target);
+  faqCache.set(repositoryId, { sig: statSig(target), entries, byFile: buildByFileMap(entries) });
 }
 
 function sanitizeLines(lines) {
@@ -200,18 +269,28 @@ function detectIndentSegment(rawLines, target) {
 }
 
 export function detectSegment(content, line) {
-  const lines = String(content || '').split('\n');
+  const text = String(content || '');
+  const key = `${line}\0${text}`;
+  const cached = segmentCache.get(key);
+  if (cached) return { ...cached.segment };
+  const lines = text.split('\n');
   const target = Math.min(Math.max(1, line), Math.max(1, lines.length));
   const brace = detectBraceSegment(lines, target);
-  if (brace) return brace;
-  const indent = detectIndentSegment(lines, target);
-  if (indent) return indent;
-  return {
-    lineStart: Math.max(1, target - 50),
-    lineEnd: Math.min(lines.length, target + 50),
-    symbol: '',
-    kind: 'range',
-  };
+  const segment = brace
+    || detectIndentSegment(lines, target)
+    || {
+      lineStart: Math.max(1, target - 50),
+      lineEnd: Math.min(lines.length, target + 50),
+      symbol: '',
+      kind: 'range',
+    };
+  const hash = createHash('sha256').update(lines.slice(segment.lineStart - 1, segment.lineEnd).join('\n')).digest('hex');
+  segmentCache.delete(key);
+  segmentCache.set(key, { segment, hash });
+  while (segmentCache.size > SEGMENT_CACHE_LIMIT) {
+    segmentCache.delete(segmentCache.keys().next().value);
+  }
+  return { ...segment };
 }
 
 function looksLikeFunctionStart(text) {
@@ -369,11 +448,21 @@ evidence: explanation.evidence || [],
 }
 
 export async function findFaq(repositoryId, file, line, { content, head } = {}) {
-  const entries = await loadEntries(repositoryId);
-  const segment = typeof content === 'string' ? detectSegment(content, line) : null;
-  const currentHash = segment ? segmentHash(content, segment) : '';
-  return entries
-    .filter((entry) => entry.file === file && entry.lineStart <= line && entry.lineEnd >= line)
+  const store = await loadFaqStore(repositoryId);
+  const fileEntries = store.byFile.get(file);
+  if (!fileEntries || !fileEntries.length) return [];
+  let currentHash = '';
+  if (typeof content === 'string') {
+    const key = `${line}\0${content}`;
+    let segInfo = segmentCache.get(key);
+    if (!segInfo) {
+      detectSegment(content, line);
+      segInfo = segmentCache.get(key);
+    }
+    currentHash = segInfo ? segInfo.hash : '';
+  }
+  return fileEntries
+    .filter((entry) => entry.lineStart <= line && entry.lineEnd >= line)
     .map((entry) => {
       const headChanged = Boolean(entry.head && head && entry.head !== head);
       const contentChanged = Boolean(entry.contentHash && currentHash && entry.contentHash !== currentHash);

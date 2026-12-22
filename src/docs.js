@@ -1,6 +1,7 @@
 // one-shot: code-reader 应用源码（本项目固定模块，非 agent 探索脚本）; no-generalize: 本地文档索引与 code-reader 解释链路强绑定
 // grill: 成品检索=skill 库无 code-reader 文档检索成品; 输入固定=docs 目录列表+问题文本; 步骤机械=遍历/抽取/切块/BM25; 判读固定=token 命中与分数; 失效场景=构造不出（仅本应用）
 import { execFile } from 'node:child_process';
+import { statSync, watch as fsWatch } from 'node:fs';
 import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -17,18 +18,107 @@ const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_CHUNKS_PER_FILE = 200;
 const CHUNK_SIZE = 1200;
 const CACHE_TTL_MS = 60 * 60 * 1000;
+const QUERY_CACHE_LIMIT = 128;
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.cache', 'build', 'dist', '.venv', 'venv', '__pycache__', 'target']);
 const TEXT_EXTENSIONS = new Set(['.md', '.markdown', '.rst', '.txt', '.adoc', '.html', '.htm', '.tex', '.json', '.yaml', '.yml']);
 
 let configCache = null;
+let configSig = null;
+let configWatcher = null;
+let configVersion = 0;
 const directoryCache = new Map();
+const dirWatchers = new Map();
+const dirVersions = new Map();
+const repoDocsCache = new Map();
+const repoDocsWatchers = new Map();
+const repoDocsVersions = new Map();
+const queryCache = new Map();
+
+function ensureConfigWatcher() {
+  if (configWatcher !== null) return Boolean(configWatcher);
+  try {
+    const dir = path.dirname(configPath);
+    const watcher = fsWatch(dir, { recursive: false }, (_event, filename) => {
+      if (!filename || filename === path.basename(configPath)) {
+        configVersion += 1;
+        configSig = null;
+      }
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+    watcher.on('error', () => {
+      try { watcher.close(); } catch { /* ignore */ }
+      configWatcher = null;
+    });
+    configWatcher = watcher;
+    return true;
+  } catch {
+    configWatcher = false;
+    return false;
+  }
+}
+
+function ensureRepoDocsWatcher(repoRoot) {
+  if (repoDocsWatchers.has(repoRoot)) return Boolean(repoDocsWatchers.get(repoRoot));
+  try {
+    const watcher = fsWatch(repoRoot, { recursive: false }, () => {
+      repoDocsVersions.set(repoRoot, (repoDocsVersions.get(repoRoot) || 0) + 1);
+      repoDocsCache.delete(repoRoot);
+      queryCache.clear();
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+    watcher.on('error', () => {
+      try { watcher.close(); } catch { /* ignore */ }
+      repoDocsWatchers.delete(repoRoot);
+    });
+    repoDocsWatchers.set(repoRoot, watcher);
+    return true;
+  } catch {
+    repoDocsWatchers.set(repoRoot, null);
+    return false;
+  }
+}
+
+function statSig(target) {
+  try {
+    const info = statSync(target, { bigint: true });
+    return `${info.mtimeNs}:${info.size}:${info.ino}`;
+  } catch {
+    return '-';
+  }
+}
+
+function ensureDirWatcher(directory) {
+  if (dirWatchers.has(directory)) return;
+  try {
+    const watcher = fsWatch(directory, { recursive: process.platform === 'darwin' }, () => {
+      dirVersions.set(directory, (dirVersions.get(directory) || 0) + 1);
+      directoryCache.delete(directory);
+      queryCache.clear();
+    });
+    if (typeof watcher.unref === 'function') watcher.unref();
+    watcher.on('error', () => {
+      try { watcher.close(); } catch { /* ignore */ }
+      dirWatchers.delete(directory);
+    });
+    dirWatchers.set(directory, watcher);
+  } catch {
+    dirWatchers.set(directory, null);
+  }
+}
 
 function invalidate() {
   directoryCache.clear();
+  queryCache.clear();
+  repoDocsCache.clear();
+  lastDocsQueryKey = null;
+  lastDocsQueryResult = null;
 }
 
 export async function getDocsConfig() {
-  if (configCache) return configCache;
+  const watcherActive = ensureConfigWatcher();
+  if (configCache && watcherActive && configSig !== null) return configCache;
+  const sig = statSig(configPath);
+  if (configCache && configSig === sig) return configCache;
   try {
     const parsed = JSON.parse(await readFile(configPath, 'utf8'));
     configCache = {
@@ -38,6 +128,7 @@ export async function getDocsConfig() {
   } catch {
     configCache = { directories: [], webEnabled: true };
   }
+  configSig = sig;
   return configCache;
 }
 
@@ -66,6 +157,7 @@ export async function saveDocsConfig(body) {
   invalidate();
   await mkdir(path.dirname(configPath), { recursive: true });
   await writeFile(configPath, `${JSON.stringify(configCache, null, 2)}\n`, { mode: 0o600 });
+  configSig = statSig(configPath);
   return configCache;
 }
 
@@ -83,11 +175,24 @@ async function directoryExists(target) {
 
 export async function repositoryDocsDirectories(repositoryRoot) {
   if (!repositoryRoot) return [];
+  const watcherActive = ensureRepoDocsWatcher(repositoryRoot);
+  const ver = repoDocsVersions.get(repositoryRoot) || 0;
+  const cached = repoDocsCache.get(repositoryRoot);
+  if (cached && watcherActive && cached.ver === ver) return cached.dirs;
+  const rootSig = statSig(repositoryRoot);
+  const docSig = `${statSig(path.join(repositoryRoot, 'Documentation'))}|${statSig(path.join(repositoryRoot, 'docs'))}|${statSig(path.join(repositoryRoot, 'doc'))}`;
+  const sig = `${rootSig}|${docSig}`;
+  if (cached && cached.sig === sig) {
+    cached.ver = ver;
+    return cached.dirs;
+  }
   const candidates = ['Documentation', 'docs', 'doc'].map((name) => path.join(repositoryRoot, name));
   const found = [];
   for (const candidate of candidates) {
     if (await directoryExists(candidate)) found.push(await realpath(candidate));
   }
+  repoDocsCache.set(repositoryRoot, { sig, ver, dirs: found });
+  while (repoDocsCache.size > 32) repoDocsCache.delete(repoDocsCache.keys().next().value);
   return found;
 }
 
@@ -234,8 +339,18 @@ function tokenize(text) {
 }
 
 async function buildDirectoryIndex(directory) {
+  ensureDirWatcher(directory);
+  const watcherActive = process.platform === 'darwin' && Boolean(dirWatchers.get(directory));
+  const ver = dirVersions.get(directory) || 0;
   const cached = directoryCache.get(directory);
-  if (cached && Date.now() - cached.builtAt < CACHE_TTL_MS) return cached;
+  if (cached && Date.now() - cached.builtAt < CACHE_TTL_MS) {
+    if (watcherActive && cached.ver === ver) return cached;
+    const dirSig = `${statSig(directory)}:${ver}`;
+    if (cached.dirSig === dirSig) {
+      cached.ver = ver;
+      return cached;
+    }
+  }
   const files = [];
   await collectFiles(directory, files, 0);
   let pdfCount = 0;
@@ -250,8 +365,39 @@ async function buildDirectoryIndex(directory) {
     const rel = path.relative(directory, file.path);
     chunks.push(...chunkDocument(text, file.path, rel, directory, file.extension));
   }
-  for (const chunk of chunks) chunk.tokens = tokenize(chunk.text);
-  const entry = { builtAt: Date.now(), files: files.length, chunks };
+  // Precompute per-chunk token frequencies, TOC flag, doc length, and inverted postings index
+  const postings = new Map();
+  let totalLength = 0;
+  for (let idx = 0; idx < chunks.length; idx += 1) {
+    const chunk = chunks[idx];
+    const tokens = tokenize(chunk.text);
+    chunk.tokens = tokens;
+    chunk.docLen = tokens.length;
+    chunk.isToc = isTableOfContents(chunk.text);
+    totalLength += tokens.length;
+    const tf = new Map();
+    for (let t = 0; t < tokens.length; t += 1) {
+      const tok = tokens[t];
+      tf.set(tok, (tf.get(tok) || 0) + 1);
+    }
+    for (const [tok, freq] of tf) {
+      let list = postings.get(tok);
+      if (!list) {
+        list = [];
+        postings.set(tok, list);
+      }
+      list.push({ idx, freq });
+    }
+  }
+  const entry = {
+    builtAt: Date.now(),
+    ver: dirVersions.get(directory) || 0,
+    dirSig: `${statSig(directory)}:${dirVersions.get(directory) || 0}`,
+    files: files.length,
+    chunks,
+    totalLength,
+    postings,
+  };
   directoryCache.set(directory, entry);
   return entry;
 }
@@ -316,20 +462,119 @@ function scoreChunks(chunks, query, sourceQuery = '', preferredRoots = []) {
   return hits;
 }
 
+function scoreIndexes(indexes, query, sourceQuery = '', preferredRoots = []) {
+  const sourceTerms = documentationSourceTerms(sourceQuery);
+  const queryTokens = [...new Set([...sourceTerms, ...tokenize(query)])].slice(0, 128);
+  if (!queryTokens.length) return [];
+  let totalDocs = 0;
+  let totalLen = 0;
+  for (const idx of indexes) {
+    totalDocs += idx.chunks.length;
+    totalLen += idx.totalLength || 0;
+  }
+  if (!totalDocs) return [];
+  const averageLength = Math.max(1, totalLen / totalDocs);
+  const preferredSet = new Set(preferredRoots);
+  const scores = new Map();
+  const seenKeys = new Set();
+
+  for (const token of queryTokens) {
+    let df = 0;
+    for (const idx of indexes) {
+      df += idx.postings.get(token)?.length || 0;
+    }
+    if (!df) continue;
+    const idf = Math.log(1 + (totalDocs - df + 0.5) / (df + 0.5));
+    const qWeight = documentationQueryWeight(token, sourceTerms) * idf;
+    for (const idx of indexes) {
+      const list = idx.postings.get(token);
+      if (!list) continue;
+      for (let i = 0; i < list.length; i += 1) {
+        const posting = list[i];
+        const chunk = idx.chunks[posting.idx];
+        const contrib = qWeight * ((posting.freq * 2.2) / (posting.freq + 1.2 * (0.25 + 0.75 * (chunk.docLen / averageLength))));
+        scores.set(chunk, (scores.get(chunk) || 0) + contrib);
+      }
+    }
+  }
+
+  const scored = [];
+  for (const [chunk, rawScore] of scores) {
+    let score = rawScore;
+    if (preferredSet.has(chunk.root)) score *= CONFIGURED_DOCUMENTATION_WEIGHT;
+    if (chunk.isToc) score *= 0.35;
+    if (score > 0.8) {
+      const dedupeKey = `${chunk.source}\0${chunk.page}\0${chunk.text}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      scored.push({ ...chunk, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score);
+  const perSource = new Map();
+  const hits = [];
+  for (const hit of scored) {
+    const count = perSource.get(hit.source) || 0;
+    if (count >= 3) continue;
+    perSource.set(hit.source, count + 1);
+    hits.push(hit);
+    if (hits.length >= 6) break;
+  }
+  return hits;
+}
+
+let lastDocsQueryKey = null;
+let lastDocsQueryResult = null;
+let lastDocsConfigVer = -1;
+
 export async function searchDocumentation({ repositoryRoot, query, sourceQuery = '' }) {
+  const repoVer = repositoryRoot ? (repoDocsVersions.get(repositoryRoot) || 0) : 0;
+  if (lastDocsQueryResult
+    && configWatcher
+    && configVersion === lastDocsConfigVer
+    && lastDocsQueryKey === `${repositoryRoot || ''}:${repoVer}\0${query}\0${sourceQuery}`) {
+    // Verify none of the indexed doc dirs have changed version
+    let intact = true;
+    const dirVers = lastDocsQueryResult.dirVers;
+    for (let i = 0; i < dirVers.length; i += 1) {
+      if ((dirVersions.get(dirVers[i].dir) || 0) !== dirVers[i].ver) {
+        intact = false;
+        break;
+      }
+    }
+    if (intact) return lastDocsQueryResult.payload;
+  }
   const config = await getDocsConfig();
   const repoDirectories = await repositoryDocsDirectories(repositoryRoot);
   const directories = [...new Set([...config.directories, ...repoDirectories])];
   if (!directories.length) {
     return { hits: [], config, stats: { directories: 0, files: 0, chunks: 0, builtAt: null } };
   }
-  const { chunks, stats } = await collectChunks(directories);
-  const unique = new Map();
-  for (const chunk of chunks) {
-    const key = `${chunk.source}\0${chunk.page}\0${chunk.text}`;
-    if (!unique.has(key)) unique.set(key, chunk);
+  const indexes = [];
+  const stats = { directories: directories.length, files: 0, chunks: 0, builtAt: null };
+  const sigParts = [];
+  const dirVers = [];
+  for (const directory of directories) {
+    const index = await buildDirectoryIndex(directory);
+    indexes.push(index);
+    stats.files += index.files;
+    stats.chunks += index.chunks.length;
+    if (!stats.builtAt || index.builtAt < stats.builtAt) stats.builtAt = index.builtAt;
+    sigParts.push(`${directory}:${index.dirSig}`);
+    dirVers.push({ dir: directory, ver: index.ver || 0 });
   }
-  const hits = scoreChunks([...unique.values()], query, sourceQuery, config.directories).map((hit) => ({
+  const qKey = `${sigParts.join('|')}\0${config.directories.join('|')}\0${query}\0${sourceQuery}`;
+  const cachedHits = queryCache.get(qKey);
+  if (cachedHits) {
+    queryCache.delete(qKey);
+    queryCache.set(qKey, cachedHits);
+    const payload = { hits: cachedHits, config, stats };
+    lastDocsQueryKey = `${repositoryRoot || ''}:${repoVer}\0${query}\0${sourceQuery}`;
+    lastDocsConfigVer = configVersion;
+    lastDocsQueryResult = { dirVers, payload };
+    return payload;
+  }
+  const hits = scoreIndexes(indexes, query, sourceQuery, config.directories).map((hit) => ({
     source: `${path.basename(hit.root)}/${hit.rel}`,
     file: hit.source,
     root: hit.root,
@@ -338,7 +583,15 @@ export async function searchDocumentation({ repositoryRoot, query, sourceQuery =
     text: hit.text,
     score: hit.score,
   }));
-  return { hits, config, stats };
+  queryCache.set(qKey, hits);
+  while (queryCache.size > QUERY_CACHE_LIMIT) {
+    queryCache.delete(queryCache.keys().next().value);
+  }
+  const payload = { hits, config, stats };
+  lastDocsQueryKey = `${repositoryRoot || ''}:${repoVer}\0${query}\0${sourceQuery}`;
+  lastDocsConfigVer = configVersion;
+  lastDocsQueryResult = { dirVers, payload };
+  return payload;
 }
 
 export async function docsStats() {

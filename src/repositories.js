@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { AppError } from './errors.js';
-import { cloneRepository, listSourceFiles, repositoryMeta, repositoryRoot, repositoryStatus, runGit } from './git.js';
+import { getGitSignature, listSourceFiles, repositoryMeta, repositoryRoot, repositoryStatus, runGit, cloneRepository } from './git.js';
 import { getResume, touchRepository } from './history.js';
 import { activateRepository } from './workspace.js';
 import { dataPath } from './paths.js';
@@ -58,14 +58,15 @@ async function buildPayload(repository) {
 
 async function payload(repository, { fresh = false } = {}) {
   const key = repository.root;
+  const sig = getGitSignature(repository.root);
   if (!fresh) {
     const cached = payloadCache.get(key);
-    if (cached && Date.now() - cached.at < PAYLOAD_TTL_MS) return cached.data;
+    if (cached && cached.sig === sig && Date.now() - cached.at < PAYLOAD_TTL_MS) return cached.data;
     const inFlight = payloadInFlight.get(key);
     if (inFlight) return inFlight;
   }
   const pending = buildPayload(repository).then((data) => {
-    payloadCache.set(key, { at: Date.now(), data });
+    payloadCache.set(key, { at: Date.now(), sig: getGitSignature(repository.root), data });
     return data;
   });
   payloadInFlight.set(key, pending);

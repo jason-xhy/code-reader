@@ -1,5 +1,5 @@
 // 能力：内核 Kconfig 解析（架构/defconfig 列表与解析触发）。
-import { readJson, sendJson } from '../http/json.js';
+import { getCachedJsonEntry, readJson, sendCachedJsonEntry, sendJson } from '../http/json.js';
 import { getRepository } from '../repositories.js';
 import { kconfigStatus, listArches, listDefconfigs, resolveKernelConfig } from '../kconfig.js';
 import { resetLspSession } from '../lsp.js';
@@ -32,15 +32,23 @@ export const kconfigRoutes = [
     // stale / 未解析时不带 values，前端据此不启用置灰。
     method: 'GET',
     pattern: /^\/api\/repositories\/([^/]+)\/kconfig\/values$/,
-    async handler({ response, params }) {
+    async handler({ request, response, params }) {
       const repository = getRepository(params[0]);
       const current = await kconfigStatus(repository);
       if (!current) {
-        sendJson(response, 200, { available: false, stale: true });
+        sendJson(response, 200, { available: false, stale: true }, request);
         return;
       }
-      const { arch, defconfig, stale, values } = current;
-      sendJson(response, 200, { available: true, arch, defconfig, stale, values });
+      const { arch, defconfig, stale, values, resolvedAt } = current;
+      const version = `${resolvedAt || 0}:${arch}:${defconfig}:${stale}`;
+      const entry = getCachedJsonEntry(`kconfig-values:${repository.id}`, version, () => ({
+        available: true,
+        arch,
+        defconfig,
+        stale,
+        values,
+      }));
+      sendCachedJsonEntry(request, response, 200, entry);
     },
   },
   {

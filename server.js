@@ -36,13 +36,31 @@ const handleApi = createRouter([
   kconfigRoutes,
 ]);
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function isAllowedHost(hostHeader) {
+  if (!hostHeader) return true;
+  const raw = String(hostHeader).trim().toLowerCase();
+  if (raw.startsWith('[')) {
+    const close = raw.indexOf(']');
+    if (close === -1) return false;
+    return LOOPBACK_HOSTS.has(raw.slice(0, close + 1));
+  }
+  const colon = raw.lastIndexOf(':');
+  const hostname = colon === -1 ? raw : raw.slice(0, colon);
+  return LOOPBACK_HOSTS.has(hostname);
+}
+
 const server = http.createServer(async (request, response) => {
   try {
+    if (!isAllowedHost(request.headers.host)) {
+      throw new AppError('非法 Host 头', 403, 'INVALID_HOST');
+    }
     const url = new URL(request.url, 'http://127.0.0.1');
     if (url.pathname.startsWith('/api/')) {
       await handleApi(request, response, url);
-    } else if (request.method === 'GET') {
-      await serveStatic(response, url.pathname);
+    } else if (request.method === 'GET' || request.method === 'HEAD') {
+      await serveStatic(response, url.pathname, request);
     } else {
       throw new AppError('请求方法不支持', 405, 'METHOD_NOT_ALLOWED');
     }
