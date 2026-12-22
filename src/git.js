@@ -278,6 +278,10 @@ export function runGit(args, options = {}) {
     timeout = 30_000,
     env = {},
     maxOutput = MAX_GIT_OUTPUT,
+    // >0 时改为「够了就停」：缓冲到该字节数即杀掉 git 并返回部分输出。
+    // 用于 diff 这类调用方本来就会截断的场景（巨型 merge commit 的 patch
+    // 可达 GB 级，先整体缓冲再截断会撞上 maxOutput 直接 413）。
+    truncateAt = 0,
   } = options;
 
   return new Promise((resolve, reject) => {
@@ -305,8 +309,22 @@ export function runGit(args, options = {}) {
       finish(reject, new AppError('Git 操作超时', 504, 'GIT_TIMEOUT'));
     }, timeout);
 
+    let truncated = false;
     child.stdout.on('data', (chunk) => {
+      if (truncated) return;
+      const before = stdoutSize;
       stdoutSize += chunk.length;
+      if (truncateAt > 0) {
+        if (stdoutSize >= truncateAt) {
+          const take = truncateAt - before;
+          if (take > 0) stdout.push(chunk.subarray(0, take));
+          truncated = true;
+          child.kill('SIGTERM');
+          return;
+        }
+        stdout.push(chunk);
+        return;
+      }
       if (stdoutSize > maxOutput) {
         child.kill('SIGTERM');
         finish(reject, new AppError('Git 输出过大', 413, 'GIT_OUTPUT_TOO_LARGE'));
@@ -324,7 +342,7 @@ export function runGit(args, options = {}) {
     child.on('close', (code) => {
       const out = Buffer.concat(stdout).toString('utf8');
       const err = cleanMessage(Buffer.concat(stderr).toString('utf8'));
-      if (code === 0) {
+      if (code === 0 || truncated) {
         finish(resolve, out);
       } else {
         finish(reject, new AppError(err || `Git 退出码 ${code}`, 400, 'GIT_ERROR'));
@@ -915,10 +933,12 @@ export async function commitDetails(root, hash) {
         cwd: root,
         timeout: 60_000,
       }),
+      // 1 MiB 足够覆盖 200 KiB 字符上限（UTF-8 最多 4 字节/字符），
+      // 超出即停止缓冲：大 merge commit 的完整 patch 可能有 GB 级。
       runGit(['show', '--format=', '--no-color', '--patch', hash, '--'], {
         cwd: root,
         timeout: 60_000,
-        maxOutput: 8 * 1024 * 1024,
+        truncateAt: 1024 * 1024,
       }),
     ]);
     const parts = metaOutput.split('\0');
