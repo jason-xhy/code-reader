@@ -52,13 +52,16 @@ export function initShortcuts() {
   // 捕获阶段消费事件：否则 CodeMirror / xterm 会先把组合键当成输入。
   document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || event.repeat) return;
+    const action = matchAction(event);
+    if (!action) return;
     // 顶层弹层（模态对话框/提交详情/动画）在场时全局组合键让路，与
     // search.js openWorkspaceSearch 同一语义：不在弹层背后开侧栏/切模式/
     // 切仓（焦点被 showModal 圈住，但面板状态会被背后改变）。Esc 关闭
     // 弹层的处理在冒泡层，不受此门禁影响。
-    if (topLayerOpen()) return;
-    const action = matchAction(event);
-    if (!action) return;
+    // 例外：K/F 标签层只对顶层窗口（topRoot() → modalRoot()）内的元素打标签，
+    // 不会碰到遮罩背后的东西，所以弹层里反而要能用（键盘-nav 的 layerMount
+    // 本来就把标签层挂进 dialog[open]）。
+    if (topLayerOpen() && action !== 'nav.hint' && action !== 'nav.sneak') return;
     if (action === 'goto.definition' || action === 'goto.references') {
       if (!state.repository || !state.currentFile) return;
       const optionText = event.altKey && !event.ctrlKey && !event.metaKey
