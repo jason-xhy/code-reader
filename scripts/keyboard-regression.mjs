@@ -2,7 +2,7 @@
 // RUN_EXISTING_BROWSER=1 also runs browser-check.mjs against the same isolated server.
 // Browser profiles and application data live outside the fixture Git repository.
 import { spawn, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -45,28 +45,71 @@ for (const name of ["a.js", "b.js", "c.js", "example.js", "extra.js"])
       "\n  return value0;\n}\n",
   );
 mkdirSync(path.join(root, "src"));
+// sample.c 开头的 demo_main 占 1..17 行（第 10 行在它里面），后面才是 300 个
+// demo_N。这样第 10 行落在同一个函数体里，多提交改了函数体内的不同行，
+// 函数提交历史才会有多行（browser-check 的容器级 j/k、提交详情都依赖这点）。
 writeFileSync(
   path.join(root, "src", "sample.c"),
-  Array.from(
-    { length: 300 },
-    (_, i) => `int demo_${i}(void) {\n  return ${i};\n}\n`,
-  ).join("\n"),
+  [
+    "int demo_main(void)",
+    "{",
+    "  int total = 0;",
+    ...Array.from({ length: 12 }, (_, i) => `  total += ${i};`),
+    "  return total;",
+    "}",
+    "",
+    ...Array.from(
+      { length: 300 },
+      (_, i) => `int demo_${i}(void) {\n  return ${i};\n}\n`,
+    ),
+  ].join("\n"),
 );
 mkdirSync(path.join(root, "drivers", "usb"), {recursive:true});
 writeFileSync(path.join(root, "drivers", "usb", "xhci.c"), "int controller;\n");
 writeFileSync(path.join(root, "src", "xhci.c"), "int duplicate;\n");
+// browser-check 的阅读路径用例会 openFile('Makefile', 5)：fixture 里有这个文件，
+// 阅读路径才会有第二条记录（否则「Ctrl+Alt+R 列表」拿不到 ≥2 行）。
+writeFileSync(
+  path.join(root, "Makefile"),
+  "all:\n\t@echo fixture\n\ncheck:\n\t@echo ok\n\nclean:\n\t@true\n",
+);
+const commit = (message) =>
+  execFileSync("git", [
+    "-C",
+    root,
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "-q",
+    "-a",
+    "-m",
+    message,
+  ]);
 execFileSync("git", ["-C", root, "add", "."]);
-execFileSync("git", [
-  "-C",
-  root,
-  "-c",
-  "user.name=Test",
-  "-c",
-  "user.email=test@example.com",
-  "commit",
-  "-m",
-  "fixture",
-]);
+commit("fixture");
+// 后两个提交改 demo_main 函数体内的不同行（第 10、11 行），再加两处其它文件，
+// 让函数提交历史有三条记录，同时提交详情里的 diff 依旧很小。
+const samplePath = path.join(root, "src", "sample.c");
+writeFileSync(
+  samplePath,
+  readFileSync(samplePath, "utf8").replace("  total += 6;", "  total += 6; /* step 2 */"),
+);
+writeFileSync(
+  path.join(root, "a.js"),
+  readFileSync(path.join(root, "a.js"), "utf8").replace("const value0 = 0;", "const value0 = 10;"),
+);
+commit("fixture: step 2");
+writeFileSync(
+  samplePath,
+  readFileSync(samplePath, "utf8").replace("  total += 7;", "  total += 7; /* step 3 */"),
+);
+writeFileSync(
+  path.join(root, "example.js"),
+  readFileSync(path.join(root, "example.js"), "utf8").replace("const value1 = 1;", "const value1 = 11;"),
+);
+commit("fixture: step 3");
 writeFileSync(
   path.join(sandbox, "profile.json"),
   JSON.stringify({
