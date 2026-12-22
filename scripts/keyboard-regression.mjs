@@ -2,16 +2,37 @@
 // RUN_EXISTING_BROWSER=1 also runs browser-check.mjs against the same isolated server.
 // Browser profiles and application data live outside the fixture Git repository.
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { WebSocket } from "ws";
+
+// Chrome 路径：CHROME_BIN 优先；否则 macOS 的 app 包，其次 PATH 里的 google-chrome。
+const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const chromeBin =
+  process.env.CHROME_BIN || (existsSync(macChrome) ? macChrome : "google-chrome");
+
+// 端口必须由本次运行独占：写死端口时，上一次被 kill 掉的运行留下的 Chrome/
+// 服务仍占着端口，新起的进程静默死掉，脚本却连到旧实例上（Page.navigate
+// 永远等不到应答）。统一用临时端口，可用 CDP_PORT / PORT 覆盖。
+const freePort = () =>
+  new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+const debugPort = process.env.CDP_PORT ? Number(process.env.CDP_PORT) : await freePort();
+const serverPort = process.env.PORT ? Number(process.env.PORT) : await freePort();
 const sandbox = mkdtempSync(path.join(os.tmpdir(), "cr-keys-"));
 const root = path.join(sandbox, "repo");
 mkdirSync(root);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const base = "http://127.0.0.1:8877";
+const base = `http://127.0.0.1:${serverPort}`;
 let chrome, socket;
 // git < 2.28 没有 `init -b`，用 symbolic-ref 指定初始分支（对空仓库同样有效）。
 execFileSync("git", ["init", root]);
@@ -55,7 +76,7 @@ writeFileSync(
 const server = spawn(process.execPath, ["server.js"], {
   env: {
     ...process.env,
-    PORT: "8877",
+    PORT: String(serverPort),
     CODE_READER_NVIM: "/bin/cat",
     CODE_READER_PROFILE_JSON: path.join(sandbox, "profile.json"),
     CODE_READER_DATA_DIR: path.join(sandbox, "data"),
@@ -77,45 +98,68 @@ try {
   });
   assert(response.ok);
   chrome = spawn(
-    process.env.CHROME_BIN ||
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    chromeBin,
     [
       "--headless=new",
       "--no-first-run",
       "--no-default-browser-check",
-      "--remote-debugging-port=9444",
+      `--remote-debugging-port=${debugPort}`,
       `--user-data-dir=${sandbox}/chrome`,
       "about:blank",
     ],
     { stdio: "ignore" },
   );
+  let chromeExit = null;
+  chrome.once("exit", (code, signal) => {
+    chromeExit = `code=${code} signal=${signal}`;
+  });
   let target;
   for (let i = 0; i < 100; i++) {
+    if (chromeExit) throw new Error(`Chrome 启动后立即退出（${chromeExit}）`);
     try {
       target = await (
-        await fetch("http://127.0.0.1:9444/json/new?about:blank", {
+        await fetch(`http://127.0.0.1:${debugPort}/json/new?about:blank`, {
           method: "PUT",
         })
       ).json();
-      break;
+      if (target?.webSocketDebuggerUrl) break;
+      target = undefined;
     } catch {}
     await sleep(100);
   }
+  if (!target?.webSocketDebuggerUrl)
+    throw new Error(
+      `无法在 ${chromeBin} 的调试端口 ${debugPort} 上创建页面（端口可能被其它浏览器占用，可用 CDP_PORT 换端口）`,
+    );
   socket = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((r) => socket.once("open", r));
   let id = 0;
   const pending = new Map();
   socket.on("message", (raw) => {
     const m = JSON.parse(raw);
-    if (pending.has(m.id)) {
-      pending.get(m.id)(m.result);
-      pending.delete(m.id);
-    }
+    const entry = pending.get(m.id);
+    if (!entry) return;
+    pending.delete(m.id);
+    if (m.error) entry.reject(new Error(`${entry.method} 失败：${m.error.message}`));
+    else entry.resolve(m.result);
   });
+  // CDP 命令一律带超时：否则一个没应答的导航/求值会让整个脚本无限挂住。
   const send = (method, params = {}) =>
-    new Promise((r) => {
-      pending.set(++id, r);
-      socket.send(JSON.stringify({ id, method, params }));
+    new Promise((resolve, reject) => {
+      const commandId = ++id;
+      const timer = setTimeout(() => {
+        pending.delete(commandId);
+        reject(new Error(`CDP 命令超时（30s）：${method}`));
+      }, 30_000);
+      pending.set(commandId, {
+        method,
+        reject,
+        resolve: (result) => {
+          clearTimeout(timer);
+          resolve(result);
+        },
+      });
+      socket.send(JSON.stringify({ id: commandId, method, params }));
     });
   const evaluate = async (expression) => {
     const r = await send("Runtime.evaluate", {
@@ -390,9 +434,7 @@ try {
         env: {
           ...process.env,
           CODE_READER_URL: base,
-          CHROME_BIN:
-            process.env.CHROME_BIN ||
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          CHROME_BIN: chromeBin,
         },
         stdio: "inherit",
       },
